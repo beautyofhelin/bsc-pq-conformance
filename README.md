@@ -1,5 +1,7 @@
 # BSC Post-Quantum Conformance Lab (BEP-736)
 
+**Live lab:** https://beautyofhelin.github.io/bsc-pq-conformance/ — run the vectors against Chapel right from your browser.
+
 An independent, repeatable conformance suite, CLI runner, and interactive browser atlas for BNB Smart Chain's post-quantum signature-verification precompiles introduced in **[BEP-736](https://github.com/bnb-chain/BEPs/blob/master/BEPs/BEP-736.md)** (Hooke upgrade):
 
 - **`0x71` (`MLDSA65VERIFY`)** — FIPS 204 ML-DSA-65 · `1,952 B pk || 32 B msg || 3,309 B sig = 5,293 B` · **9,000 gas**
