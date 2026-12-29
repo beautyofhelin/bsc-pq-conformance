@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BEP-736 Conformance Atlas — BNB Smart Chain Post-Quantum Precompiles</title>
+  <meta name="description" content="Byte-by-byte signature anatomy coverage map, multi-client conformance suite (Geth vs reth-bsc), exact gas verification, and live interactive verifier for BNB Smart Chain BEP-736 precompiles 0x71 (ML-DSA-65) and 0x72 (SLH-DSA-SHA2-128s)." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%276%27 fill=%27%2312151c%27/%3E%3Ctext x=%2716%27 y=%2721%27 text-anchor=%27middle%27 font-family=%27monospace%27 font-weight=%27bold%27 font-size=%2713%27 fill=%27%23e5a100%27%3E736%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="masthead">
+    <div class="container masthead-inner">
+      <div class="masthead-top">
+        <div class="brand">
+          <span class="brand-badge">BEP-736</span>
+          <span class="brand-sep">/</span>
+          <span class="brand-sub">BNB SMART CHAIN · HOOKE PRECOMPILES</span>
+        </div>
+        <nav class="top-nav" aria-label="Primary">
+          <a href="#anatomy">Anatomy Map</a>
+          <a href="#gas">Exact Gas</a>
+          <a href="#clients">Client Diversity</a>
+          <a href="#matrix">Vectors</a>
+          <a href="#byos">Sign &amp; Verify</a>
+        </nav>
+      </div>
+
+      <div class="hero-grid">
+        <div class="hero-copy">
+          <h1>Post-Quantum Precompile Conformance Atlas</h1>
+          <p class="hero-lead">
+            Independent byte-level conformance suite for BNB Smart Chain's
+            <code>0x71</code> (<strong>ML-DSA-65</strong>, FIPS 204) and
+            <code>0x72</code> (<strong>SLH-DSA-SHA2-128s</strong>, FIPS 205) verification precompiles.
+            Cross-verified against dual cryptographic oracles, live Chapel <strong>Geth</strong> and
+            <strong>reth-bsc</strong> nodes, and the <code>bnb-chain/bsc</code> Go reference.
+          </p>
+        </div>
+        <div class="hero-meta-card">
+          <div class="meta-row">
+            <span class="meta-label">Latest Verified Run</span>
+            <span class="meta-val mono" id="hero-run-time">Loading...</span>
+          </div>
+          <div class="meta-row">
+            <span class="meta-label">Chapel Block / Chain</span>
+            <span class="meta-val mono" id="hero-block">Loading...</span>
+          </div>
+          <div class="meta-row">
+            <span class="meta-label">Mainnet Activation</span>
+            <span class="meta-val" id="hero-mainnet">Loading...</span>
+          </div>
+          <div class="meta-row">
+            <span class="meta-label">Go Reference (<code>core/vm</code>)</span>
+            <span class="meta-val mono">51bc0a1 · 2,363 / 2,363 PASS</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="pillar-strip" id="pillar-strip">
+        <div class="pillar">
+          <div class="pillar-kicker">CHAPEL · GETH (GO)</div>
+          <div class="pillar-num" id="stat-geth">—</div>
+          <div class="pillar-sub mono" id="stat-geth-sub">Loading report...</div>
+        </div>
+        <div class="pillar">
+          <div class="pillar-kicker">CHAPEL · RETH-BSC (RUST)</div>
+          <div class="pillar-num" id="stat-reth">—</div>
+          <div class="pillar-sub mono" id="stat-reth-sub">Multi-client differential</div>
+        </div>
+        <div class="pillar">
+          <div class="pillar-kicker">DUAL SPEC ORACLES</div>
+          <div class="pillar-num" id="stat-oracles">—</div>
+          <div class="pillar-sub">Node 24 OpenSSL + @noble/post-quantum</div>
+        </div>
+        <div class="pillar">
+          <div class="pillar-kicker">FIXED PRECOMPILE GAS</div>
+          <div class="pillar-num mono">9,000 / 30,000</div>
+          <div class="pillar-sub">Exact binary-searched on Geth &amp; reth-bsc</div>
+        </div>
+      </div>
+
+      <div class="runner-bar">
+        <div class="runner-controls">
+          <label class="ctrl-group">
+            <span class="ctrl-label">Suite Mode</span>
+            <select id="run-mode">
+              <option value="curated" selected>Curated Subset (239 vectors · ~2s)</option>
+              <option value="full">Full Corpus (2,363 vectors)</option>
+            </select>
+          </label>
+          <label class="ctrl-group">
+            <span class="ctrl-label">Live Chapel RPC</span>
+            <select id="rpc-select">
+              <option value="https://data-seed-prebsc-1-s1.bnbchain.org:8545">BNB Chain Seed 1 — Geth</option>
+              <option value="https://data-seed-prebsc-2-s1.bnbchain.org:8545">BNB Chain Seed 2 — Geth</option>
+              <option value="https://bsc-testnet-rpc.publicnode.com">PublicNode — reth-bsc</option>
+              <option value="custom">Custom RPC URL...</option>
+            </select>
+          </label>
+          <input type="url" id="rpc-custom" class="custom-rpc hidden" placeholder="https://your-chapel-rpc.example" aria-label="Custom RPC URL" />
+          <button id="btn-run-live" class="btn btn-primary" type="button">Run Live on Chapel</button>
+          <button id="btn-stop-live" class="btn btn-secondary hidden" type="button">Stop</button>
+        </div>
+        <div class="runner-status" id="runner-status">
+          <span class="status-dot dot-ok" id="status-dot"></span>
+          <span id="status-text">Loaded committed Chapel report (2,363 / 2,363 PASS). Click Run Live to stream fresh results onto the anatomy maps.</span>
+        </div>
+        <div class="progress-track hidden" id="progress-track">
+          <div class="progress-fill" id="progress-fill" style="width:0%"></div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-stack">
+    <!-- SECTION 1: BYTE-BY-BYTE SIGNATURE ANATOMY COVERAGE MAP -->
+    <section id="anatomy" class="panel anatomy-section">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">PLATE I · STRUCTURAL COVERAGE</p>
+          <h2>Byte-by-Byte Signature Anatomy Coverage Map</h2>
+          <p class="section-desc">
+            Every cell represents an exact byte of the BEP-736 precompile input (<code>publicKey || 32 B msg || signature</code>).
+            Plotted cells show every tested single-bit flip and structural boundary mutation. Hover any byte to inspect its
+            cryptographic region; click a tested byte to jump to its exact vector below.
+          </p>
+        </div>
+        <div class="legend" aria-label="Coverage legend">
+          <span class="legend-item"><i class="swatch sw-bitflip"></i>Bit-flip PASS</span>
+          <span class="legend-item"><i class="swatch sw-struct"></i>Structural / Boundary PASS</span>
+          <span class="legend-item"><i class="swatch sw-pending"></i>Running</span>
+          <span class="legend-item"><i class="swatch sw-fail"></i>Fail / Divergence</span>
+          <span class="legend-item"><i class="swatch sw-untested"></i>Untested byte</span>
+        </div>
+      </div>
+
+      <div class="anatomy-grid">
+        <article class="plate" id="plate-mldsa65">
+          <div class="plate-head">
+            <div>
+              <h3><code>0x71</code> ML-DSA-65 <span class="plate-std">FIPS 204</span></h3>
+              <p class="plate-sub mono">1,952 B pk || 32 B msg || 3,309 B sig · 5,293 B · 9,000&nbsp;gas</p>
+            </div>
+            <div class="plate-counter mono" id="plate-mldsa65-count">—</div>
+          </div>
+          <div class="region-bar" id="regions-mldsa65"></div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-mldsa65" aria-label="ML-DSA-65 byte-by-byte coverage map"></canvas>
+            <div class="map-tooltip hidden" id="tooltip-mldsa65"></div>
+          </div>
+          <div class="region-stats" id="region-stats-mldsa65"></div>
+        </article>
+
+        <article class="plate" id="plate-slhdsa">
+          <div class="plate-head">
+            <div>
+              <h3><code>0x72</code> SLH-DSA-SHA2-128s <span class="plate-std">FIPS 205</span></h3>
+              <p class="plate-sub mono">32 B pk || 32 B msg || 7,856 B sig · 7,920 B · 30,000&nbsp;gas</p>
+            </div>
+            <div class="plate-counter mono" id="plate-slhdsa-count">—</div>
+          </div>
+          <div class="region-bar" id="regions-slhdsa"></div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-slhdsa" aria-label="SLH-DSA-SHA2-128s byte-by-byte coverage map"></canvas>
+            <div class="map-tooltip hidden" id="tooltip-slhdsa"></div>
+          </div>
+          <div class="region-stats" id="region-stats-slhdsa"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- SECTION 2: EXACT GAS & MALFORMED-INPUT SEMANTICS -->
+    <section id="gas" class="panel">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">PLATE II · EXACT GAS &amp; BEP-736 §4.3–4.4</p>
+          <h2>Exact Gas Breakdown &amp; Malformed-Input Semantics</h2>
+          <p class="section-desc">
+            Instead of noisy <code>eth_estimateGas</code> approximations, we binary-search the exact single-gas-unit
+            <code>eth_call</code> threshold on both live Chapel <strong>Geth</strong> and <strong>reth-bsc</strong>.
+            Empty and short inputs isolate the exact fixed precompile cost (<strong>9,000</strong> and <strong>30,000</strong> gas);
+            full-size direct transactions are dominated by <strong>EIP-7623's calldata floor</strong>
+            (<code>21,000 + 10 × (zero + 4 × nonZero)</code>). Inside a contract <code>STATICCALL</code>, only the fixed precompile gas applies.
+          </p>
+        </div>
+      </div>
+
+      <div class="gas-callouts">
+        <div class="gas-callout">
+          <div class="callout-title">Invalid Length Behavior (BEP-736 §4.3)</div>
+          <p>
+            Both <code>0x71</code> and <code>0x72</code> return 32-byte <code>0</code> on empty or wrong-length inputs,
+            <strong>do not revert</strong>, and still charge the full fixed precompile gas (<code>9,000</code> / <code>30,000</code>).
+            Supplying 1 gas less (<code>29,999</code> / <code>50,999</code> on empty input) triggers standard EVM out-of-gas.
+          </p>
+        </div>
+        <div class="gas-callout">
+          <div class="callout-title">Why Direct Call Gas Exceeds 9,000 / 30,000</div>
+          <p>
+            A direct transaction carrying 5,293 B (ML-DSA) or 7,920 B (SLH-DSA) hits EIP-7623's calldata floor
+            (<code>~230.8k</code> / <code>~336.9k</code> gas), which is larger than <code>intrinsic + precompileGas</code>.
+            Smart contracts calling via <code>STATICCALL</code> pay only <strong>9,000</strong> or <strong>30,000</strong> gas for the precompile itself.
+          </p>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="gas-table">
+          <thead>
+            <tr>
+              <th>Probe</th>
+              <th class="num">Exact Min Gas</th>
+              <th class="num">Tx Intrinsic</th>
+              <th class="num">EIP-7623 Floor</th>
+              <th class="num">Observed Precompile</th>
+              <th class="num">BEP-736 Spec</th>
+              <th>Return</th>
+              <th>Behavior at Min − 1 Gas</th>
+            </tr>
+          </thead>
+          <tbody id="gas-tbody">
+            <tr><td colspan="8" class="muted">Loading exact gas measurements...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 3: CLIENT DIVERSITY & LIVE DIFFERENTIAL -->
+    <section id="clients" class="panel">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">PLATE III · MULTI-CLIENT CONSENSUS</p>
+          <h2>Client Diversity &amp; Live Differential Verification</h2>
+          <p class="section-desc">
+            BEP-736 §7 requires every client implementation to agree on verification results, including malformed inputs.
+            Probing public Chapel RPCs revealed live client diversity: BNB Chain's official seeds run
+            <strong>Geth (Go)</strong> while PublicNode runs <strong>reth-bsc (Rust)</strong>.
+          </p>
+        </div>
+      </div>
+
+      <div class="client-grid">
+        <div>
+          <h3 class="subhead">Public Chapel RPCs Probed</h3>
+          <div class="table-wrap">
+            <table class="data-table" id="client-table">
+              <thead>
+                <tr>
+                  <th>Endpoint</th>
+                  <th>Client Version</th>
+                  <th class="num">Block</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="client-tbody">
+                <tr><td colspan="4" class="muted">Loading client diversity data...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="diff-box">
+          <h3 class="subhead">Interactive RPC Differential Compare</h3>
+          <p class="muted-sm">
+            Compare any two Chapel RPC endpoints head-to-head on the curated 239-vector suite directly from your browser.
+          </p>
+          <div class="diff-inputs">
+            <label>
+              <span>Client A (Primary)</span>
+              <input type="url" id="diff-rpc-a" value="https://data-seed-prebsc-1-s1.bnbchain.org:8545" />
+            </label>
+            <label>
+              <span>Client B (Secondary)</span>
+              <input type="url" id="diff-rpc-b" value="https://bsc-testnet-rpc.publicnode.com" />
+            </label>
+          </div>
+          <div class="diff-actions">
+            <button id="btn-run-diff" class="btn btn-primary" type="button">Compare Curated Suite (239)</button>
+            <span class="mono muted-sm" id="diff-status">Committed full run: 2,363 / 2,363 agree (0 divergences).</span>
+          </div>
+          <div class="diff-summary" id="diff-summary"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: CONFORMANCE MATRIX & VECTOR INSPECTOR -->
+    <section id="matrix" class="panel">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">PLATE IV · CORPUS EXPLORER</p>
+          <h2>Conformance Matrix &amp; Byte-Level Vector Inspector</h2>
+          <p class="section-desc">
+            Filter all 2,363 vectors by precompile, structural category, or keyword. Click any row to inspect its exact
+            byte mutation, oracle verification, and <code>cast call</code> / <code>curl</code> reproduction command.
+          </p>
+        </div>
+      </div>
+
+      <div class="filter-bar">
+        <select id="filter-alg" aria-label="Filter by algorithm">
+          <option value="all">All Precompiles (2,363)</option>
+          <option value="mldsa65">0x71 ML-DSA-65 (1,263)</option>
+          <option value="slhdsa">0x72 SLH-DSA-SHA2-128s (1,100)</option>
+        </select>
+        <select id="filter-cat" aria-label="Filter by category">
+          <option value="all">All Categories</option>
+        </select>
+        <select id="filter-status" aria-label="Filter by status">
+          <option value="all">All Results</option>
+          <option value="pass">Passed</option>
+          <option value="fail">Failed</option>
+        </select>
+        <input type="search" id="filter-search" placeholder="Search vector ID, region, or reason..." aria-label="Search vectors" />
+        <span class="mono filter-count" id="filter-count">—</span>
+      </div>
+
+      <div class="explorer-split">
+        <div class="matrix-pane">
+          <div class="table-wrap">
+            <table class="data-table compact" id="vector-table">
+              <thead>
+                <tr>
+                  <th>Vector ID</th>
+                  <th>Precompile</th>
+                  <th>Category</th>
+                  <th class="num">Bytes</th>
+                  <th>Expected</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="vector-tbody">
+                <tr><td colspan="6" class="muted">Loading corpus...</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="pager">
+            <button id="btn-prev-page" class="btn btn-secondary btn-sm" type="button">Previous</button>
+            <span class="mono muted-sm" id="page-info">Page 1</span>
+            <button id="btn-next-page" class="btn btn-secondary btn-sm" type="button">Next</button>
+          </div>
+        </div>
+
+        <aside class="inspector-pane" id="inspector-pane">
+          <div class="inspector-head">
+            <h3 id="insp-id">Select a vector</h3>
+            <button id="btn-insp-run" class="btn btn-primary btn-sm" type="button" disabled>Verify Live on Chapel</button>
+          </div>
+          <p class="insp-why" id="insp-why">Click any tested byte on the Signature Anatomy Map or any row in the table to inspect its cryptographic structure and exact bytes.</p>
+          <dl class="insp-meta" id="insp-meta"></dl>
+          <div class="insp-live mono hidden" id="insp-live"></div>
+          <div class="insp-block hidden" id="insp-hex-wrap">
+            <div class="insp-label">Mutated Byte Window</div>
+            <pre class="code-box" id="insp-hex"></pre>
+          </div>
+          <div class="insp-block hidden" id="insp-cmd-wrap">
+            <div class="insp-label-row"><span class="insp-label">Reproduce via JSON-RPC (<code>curl</code>)</span><button id="btn-copy-curl" class="btn btn-secondary btn-xs" type="button">Copy</button></div>
+            <pre class="code-box" id="insp-cmd"></pre>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- SECTION 5: BRING YOUR OWN SIGNATURE -->
+    <section id="byos" class="panel">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">PLATE V · LIVE SANDBOX</p>
+          <h2>Bring Your Own Post-Quantum Signature</h2>
+          <p class="section-desc">
+            Generate a fresh ML-DSA-65 or SLH-DSA-SHA2-128s keypair in your browser using <code>@noble/post-quantum</code>,
+            sign any 32-byte digest, verify it live against Chapel's <code>0x71</code> / <code>0x72</code> precompile,
+            and optionally flip 1 bit to watch the precompile reject it.
+          </p>
+        </div>
+      </div>
+
+      <div class="byos-controls">
+        <label class="ctrl-group">
+          <span class="ctrl-label">Algorithm</span>
+          <select id="byos-alg">
+            <option value="mldsa65">0x71 — ML-DSA-65 (FIPS 204 · fast)</option>
+            <option value="slhdsa">0x72 — SLH-DSA-SHA2-128s (FIPS 205 · ~2–4s sign)</option>
+          </select>
+        </label>
+        <label class="ctrl-group grow">
+          <span class="ctrl-label">Message Text (SHA-256 hashed to 32 B)</span>
+          <input type="text" id="byos-msg" value="BEP-736 post-quantum verification test" />
+        </label>
+        <button id="btn-byos-sign" class="btn btn-primary" type="button">Keygen + Sign + Verify Live</button>
+        <button id="btn-byos-flip" class="btn btn-secondary" type="button" disabled>Flip 1 Bit &amp; Re-Verify</button>
+      </div>
+
+      <div class="byos-output" id="byos-output">
+        <p class="muted-sm">Click <strong>Keygen + Sign + Verify Live</strong> to generate an ephemeral keypair locally in your browser and call Chapel testnet.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>BSC Post-Quantum Conformance Lab (BEP-736)</strong> · Experimental, independent verification tooling. Not affiliated with BNB Chain. <a href="https://github.com/beautyofhelin/bsc-pq-conformance">Source on GitHub</a>
+      </div>
+      <div class="mono muted-sm">
+        FIPS 204 (ML-DSA-65) · FIPS 205 (SLH-DSA-SHA2-128s) · Dual-Oracle Verified
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
