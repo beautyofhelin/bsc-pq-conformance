@@ -6,6 +6,22 @@ import { runSuite, formatMarkdownReport } from "./runner.mjs";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
+function printHelp() {
+  console.log(`Usage: node src/cli.mjs [options]
+
+Runs the BEP-736 vectors against a BSC RPC endpoint with eth_call.
+
+  --network <chapel|mainnet>  Network preset (default: chapel)
+  --rpc <url>                 Use this RPC instead of the preset
+  --diff-rpc <url>            Also run against a second RPC and compare results
+  --diff-all                  Compare the full corpus, not only the curated subset
+  --curated                   Run only the curated subset (239 vectors)
+  --no-probe-clients          Skip the web3_clientVersion probe
+  --concurrency <n>           Parallel calls (default: 6)
+  --out <dir>                 Write JSON and Markdown reports to this folder
+  -h, --help                  Show this help`);
+}
+
 function parseArgs(argv) {
   const args = {
     network: "chapel",
@@ -27,6 +43,8 @@ function parseArgs(argv) {
     else if (a === "--no-probe-clients") args.probeClients = false;
     else if (a === "--concurrency") args.concurrency = parseInt(argv[++i], 10);
     else if (a === "--out") args.out = argv[++i];
+    else if (a === "--help" || a === "-h") { printHelp(); process.exit(0); }
+    else { console.error(`Unknown option: ${a}\n`); printHelp(); process.exit(2); }
   }
   return args;
 }
