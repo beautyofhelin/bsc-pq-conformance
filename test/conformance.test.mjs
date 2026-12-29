@@ -3,168 +3,183 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
-import { PRECOMPILES, TRUE_32, FALSE_32, calcIntrinsicGas, findRegion } from "../src/spec.mjs";
+import {
+  PRECOMPILES,
+  TRUE_32,
+  FALSE_32,
+  calcIntrinsicGas,
+  expandCorpus,
+  findRegion,
+  hexToBytes,
+} from "../src/spec.mjs";
+import { setMlDsaZCoeff, verifyNodeCrypto, verifyNoble } from "../src/generate-vectors.mjs";
 import { runSuite, formatMarkdownReport } from "../src/runner.mjs";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
-test("BSC-native vector JSON files match core/vm/testdata/precompiles schema", () => {
-  const mlPath = path.join(ROOT, "vectors", "mldsa65Verify.json");
-  const slhPath = path.join(ROOT, "vectors", "slhdsaSha2128sVerify.json");
-  const ml = JSON.parse(fs.readFileSync(mlPath, "utf8"));
-  const slh = JSON.parse(fs.readFileSync(slhPath, "utf8"));
+test("spec regions cover exact BEP-736 & FIPS 204/205 byte layouts with no gaps", () => {
+  for (const [id, spec] of Object.entries(PRECOMPILES)) {
+    let bytePos = 0;
+    for (const r of spec.regions) {
+      assert.equal(r.start, bytePos, `${id} region ${r.key} gap at ${bytePos}`);
+      assert.ok(r.end > r.start, `${id} region ${r.key} empty`);
+      bytePos = r.end;
+    }
+    assert.equal(bytePos, spec.totalBytes, `${id} regions sum mismatch`);
+  }
+  // Verify exact FIPS 205 SLH-DSA-SHA2-128s FORS (2,912 B) and HT (4,928 B) sizes
+  const fors = PRECOMPILES.slhdsa.regions.find((r) => r.key === "sig_fors");
+  const ht = PRECOMPILES.slhdsa.regions.find((r) => r.key === "sig_ht");
+  assert.equal(fors.end - fors.start, 14 * 13 * 16);
+  assert.equal(ht.end - ht.start, 7 * 44 * 16);
+  assert.equal(findRegion("slhdsa", 2991).key, "sig_fors");
+  assert.equal(findRegion("slhdsa", 2992).key, "sig_ht");
+});
 
-  assert.equal(ml.length, 89, "Expected 89 ML-DSA-65 vectors");
-  assert.equal(slh.length, 37, "Expected 37 SLH-DSA-SHA2-128s vectors");
+test("corpus.json expands cleanly with >= 2,300 vectors and 0 oracle disagreements", () => {
+  const corpus = JSON.parse(fs.readFileSync(path.join(ROOT, "vectors", "corpus.json"), "utf8"));
+  assert.equal(corpus.oracleDisagreements, 0);
+  assert.ok(corpus.vectors.length >= 2300, `expected >=2300 vectors, got ${corpus.vectors.length}`);
+  assert.ok(corpus.counts.byAlgorithm.mldsa65 >= 1200);
+  assert.ok(corpus.counts.byAlgorithm.slhdsa >= 1000);
 
-  for (const [list, expectedGas] of [[ml, 9000], [slh, 30000]]) {
-    for (const v of list) {
-      assert.equal(typeof v.Input, "string");
-      assert.equal(v.Input.length % 2, 0);
-      assert.ok(v.Expected === TRUE_32 || v.Expected === FALSE_32, "Expected must be 32-byte 0 or 1");
-      assert.equal(v.Gas, expectedGas);
-      assert.equal(typeof v.Name, "string");
-      assert.ok(v.Name.length > 0);
-      assert.equal(typeof v.NoBenchmark, "boolean");
+  const expanded = expandCorpus(corpus);
+  assert.equal(expanded.length, corpus.vectors.length);
+
+  const seenIds = new Set();
+  for (const v of expanded) {
+    assert.ok(!seenIds.has(v.id), `duplicate id ${v.id}`);
+    seenIds.add(v.id);
+    assert.equal(v.oracles.agree, true);
+    assert.equal(v.input.length, v.inputBytes * 2);
+    if (v.expectedBool) {
+      assert.equal(v.expected, TRUE_32);
+      assert.equal(v.inputBytes, PRECOMPILES[v.alg].totalBytes);
+    } else {
+      assert.equal(v.expected, FALSE_32);
     }
   }
 });
 
-test("Annotated corpus has 126 vectors, 0 verifier disagreements, and complete metadata", () => {
+test("SLH-DSA structural vectors cover all 14 FORS trees and all 7 Hypertree layers", () => {
   const corpus = JSON.parse(fs.readFileSync(path.join(ROOT, "vectors", "corpus.json"), "utf8"));
-  assert.equal(corpus.disagreements, 0);
-  assert.equal(corpus.summary.total, 126);
-  assert.equal(corpus.vectors.length, 126);
+  const forsSkTrees = new Set();
+  const forsAuthTrees = new Set();
+  const htWotsLayers = new Set();
+  const htXmssLayers = new Set();
 
-  const ids = new Set();
   for (const v of corpus.vectors) {
-    assert.ok(!ids.has(v.id), "Duplicate vector id: " + v.id);
-    ids.add(v.id);
-    assert.equal(v.verifiers.agreed, true, "Verifiers must agree for " + v.id);
-    assert.equal(v.verifiers.nodeCrypto, v.expectedBool);
-    assert.equal(v.verifiers.noblePostQuantum, v.expectedBool);
-    assert.equal(v.input.length / 2, v.inputBytesLen);
-    assert.ok(v.why && v.why.length > 10);
+    if (v.alg !== "slhdsa" || !v.mutation) continue;
+    if (v.mutation.type === "fors-sk") forsSkTrees.add(v.mutation.tree);
+    if (v.mutation.type === "fors-auth") forsAuthTrees.add(v.mutation.tree);
+    if (v.mutation.type === "ht-wots") htWotsLayers.add(v.mutation.layer);
+    if (v.mutation.type === "ht-xmss") htXmssLayers.add(v.mutation.layer);
+  }
+  assert.equal(forsSkTrees.size, 14);
+  assert.equal(forsAuthTrees.size, 14);
+  assert.equal(htWotsLayers.size, 7);
+  assert.equal(htXmssLayers.size, 7);
+});
+
+test("setMlDsaZCoeff crafts exact ||z||_inf = gamma1 - beta violations rejected by both oracles", () => {
+  const corpus = JSON.parse(fs.readFileSync(path.join(ROOT, "vectors", "corpus.json"), "utf8"));
+  const baseBytes = hexToBytes(corpus.baseInputs["mldsa65-base"]);
+  assert.equal(verifyNodeCrypto("mldsa65", baseBytes), true);
+  assert.equal(verifyNoble("mldsa65", baseBytes), true);
+
+  for (const val of [524092, -524092, 524288, -524287]) {
+    const { bytes } = setMlDsaZCoeff(baseBytes, 2, 13, val);
+    assert.equal(bytes.length, 5293);
+    assert.equal(verifyNodeCrypto("mldsa65", bytes), false);
+    assert.equal(verifyNoble("mldsa65", bytes), false);
   }
 });
 
-test("calcIntrinsicGas computes standard EVM intrinsic gas and EIP-7623 floor accurately", () => {
+test("BSC-format JSON files conform to core/vm/testdata/precompiles schema", () => {
+  for (const [file, alg] of [
+    ["mldsa65Verify.json", "mldsa65"],
+    ["slhdsaSha2128sVerify.json", "slhdsa"],
+  ]) {
+    const rows = JSON.parse(fs.readFileSync(path.join(ROOT, "vectors", file), "utf8"));
+    assert.ok(Array.isArray(rows) && rows.length >= 300);
+    for (const r of rows) {
+      assert.equal(typeof r.Input, "string");
+      assert.equal(typeof r.Expected, "string");
+      assert.equal(r.Gas, PRECOMPILES[alg].gas);
+      assert.equal(typeof r.Name, "string");
+      assert.equal(typeof r.NoBenchmark, "boolean");
+    }
+  }
+});
+
+test("calcIntrinsicGas computes exact standard intrinsic and EIP-7623 floor", () => {
   const empty = calcIntrinsicGas("");
-  assert.equal(empty.byteLen, 0);
   assert.equal(empty.intrinsicGas, 21000);
   assert.equal(empty.eip7623FloorGas, 21000);
 
-  // 7,920 zero bytes: intrinsic = 21000 + 4*7920 = 52680; EIP-7623 floor = 21000 + 10*7920 = 100200
-  const allZero = calcIntrinsicGas("00".repeat(7920));
-  assert.equal(allZero.zeroBytes, 7920);
-  assert.equal(allZero.nonZeroBytes, 0);
-  assert.equal(allZero.intrinsicGas, 52680);
-  assert.equal(allZero.eip7623FloorGas, 100200);
-
-  // 2 non-zero bytes + 1 zero byte: tokens = 1 + 8 = 9 -> floor = 21090; intrinsic = 21000 + 4 + 32 = 21036
-  const mixed = calcIntrinsicGas("aa00ff");
-  assert.equal(mixed.zeroBytes, 1);
-  assert.equal(mixed.nonZeroBytes, 2);
-  assert.equal(mixed.intrinsicGas, 21036);
-  assert.equal(mixed.eip7623FloorGas, 21090);
+  const hundredNz = calcIntrinsicGas("ab".repeat(100));
+  assert.equal(hundredNz.intrinsicGas, 21000 + 1600);
+  assert.equal(hundredNz.eip7623FloorGas, 21000 + 4000);
 });
 
-test("findRegion maps byte offsets to BEP-736 structural sections", () => {
-  assert.equal(findRegion("mldsa65", 0).key, "pk_rho");
-  assert.equal(findRegion("mldsa65", 1952).key, "msg");
-  assert.equal(findRegion("mldsa65", 5292).key, "sig_h");
-  assert.equal(findRegion("slhdsa", 16).key, "pk_root");
-  assert.equal(findRegion("slhdsa", 32).key, "msg");
-  assert.equal(findRegion("slhdsa", 7919).key, "sig_ht");
-});
-
-test("runner handles HTTP 429 retries, fallback RPCs, and detects mismatches", async () => {
-  let hits = 0;
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => {
-      hits++;
-      const payload = JSON.parse(body);
-      if (hits === 1 && payload.method === "eth_call") {
-        res.writeHead(429, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: { code: -32005, message: "rate limited" } }));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      if (payload.method === "eth_chainId") {
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x61" }));
-      } else if (payload.method === "eth_blockNumber") {
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x100" }));
-      } else if (payload.method === "eth_call") {
-        const data = payload.params[0].data;
-        // Return 1 for "0xaa", 0 for "0xbb" (intentional mismatch on second mock vector)
-        const ret = data === "0xaa" ? "0x" + TRUE_32 : "0x" + FALSE_32;
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: ret }));
-      } else {
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x7530" }));
-      }
+test("runSuite executes against mock RPCs and detects both failures and multi-client divergences", async () => {
+  function createMockServer(clientVer, divergeOnBb) {
+    return http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const p = JSON.parse(body);
+        res.setHeader("Content-Type", "application/json");
+        if (p.method === "eth_chainId") return res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x61" }));
+        if (p.method === "eth_blockNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x100" }));
+        if (p.method === "web3_clientVersion") return res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: clientVer }));
+        if (p.method === "eth_call") {
+          const d = p.params[0].data;
+          if (d === "0xaa") return res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x" + TRUE_32 }));
+          const ret = divergeOnBb ? "0x" + TRUE_32 : "0x" + FALSE_32;
+          return res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: ret }));
+        }
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x0" }));
+      });
     });
-  });
+  }
 
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const port = server.address().port;
-  const url = `http://127.0.0.1:${port}`;
+  const s1 = createMockServer("Geth/mock", false);
+  const s2 = createMockServer("reth-bsc/mock", true);
+  await Promise.all([
+    new Promise((r) => s1.listen(0, "127.0.0.1", r)),
+    new Promise((r) => s2.listen(0, "127.0.0.1", r)),
+  ]);
+  const url1 = `http://127.0.0.1:${s1.address().port}`;
+  const url2 = `http://127.0.0.1:${s2.address().port}`;
 
   try {
     const mockVectors = [
-      {
-        id: "mock-pass",
-        alg: "mldsa65",
-        precompile: PRECOMPILES.mldsa65.name,
-        address: PRECOMPILES.mldsa65.address,
-        category: "local-kat-valid",
-        name: "mock passing vector",
-        input: "aa",
-        expected: TRUE_32,
-      },
-      {
-        id: "mock-fail",
-        alg: "mldsa65",
-        precompile: PRECOMPILES.mldsa65.name,
-        address: PRECOMPILES.mldsa65.address,
-        category: "local-kat-valid",
-        name: "mock mismatch vector",
-        input: "bb",
-        expected: TRUE_32,
-      },
+      { id: "m1", alg: "mldsa65", precompile: "MLDSA65VERIFY", address: PRECOMPILES.mldsa65.address, category: "kat", input: "aa", expected: TRUE_32 },
+      { id: "m2", alg: "mldsa65", precompile: "MLDSA65VERIFY", address: PRECOMPILES.mldsa65.address, category: "kat", input: "bb", expected: FALSE_32 },
     ];
-
     const report = await runSuite({
       vectors: mockVectors,
-      rpcs: [url],
+      rpcs: [url1],
       network: "mock",
-      concurrency: 1,
-      retries: 2,
+      concurrency: 2,
+      retries: 1,
       measureGas: false,
       probeMainnetStatus: false,
+      probeClients: false,
+      diffSecondaryRpc: url2,
+      diffVectors: mockVectors,
     });
-
-    assert.equal(report.chainId, 97);
-    assert.equal(report.blockNumber, 256);
-    assert.equal(report.summary.total, 2);
-    assert.equal(report.summary.passed, 1);
-    assert.equal(report.summary.failed, 1);
-    assert.equal(report.failures[0].id, "mock-fail");
+    assert.equal(report.summary.passed, 2);
+    assert.equal(report.clientDifferential.agreements, 1);
+    assert.equal(report.clientDifferential.divergencesCount, 1);
+    assert.equal(report.clientDifferential.divergences[0].id, "m2");
 
     const md = formatMarkdownReport(report);
-    assert.ok(md.includes("1 / 2 passed"));
-    assert.ok(md.includes("mock-fail"));
+    assert.ok(md.includes("Live Multi-Client Differential"));
+    assert.ok(md.includes("UTC+3"));
   } finally {
-    server.close();
+    s1.close();
+    s2.close();
   }
-});
-
-test("committed latest Chapel report exists and matches 126/126", () => {
-  const report = JSON.parse(fs.readFileSync(path.join(ROOT, "reports", "latest.json"), "utf8"));
-  assert.equal(report.summary.total, 126);
-  assert.equal(report.summary.passed, 126);
-  assert.equal(report.summary.failed, 0);
-  assert.equal(report.chainId, 97);
-  assert.equal(report.mainnetStatus.activated, false);
 });

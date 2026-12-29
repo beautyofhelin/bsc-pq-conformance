@@ -1,33 +1,37 @@
-# [DRAFT — NOT SUBMITTED] Upstream Contribution Note for `bnb-chain/bsc`
+# DRAFT — Upstream Contribution to `bnb-chain/bsc` (Not Submitted)
 
-> **Status:** Draft only. Not submitted to `bnb-chain/bsc`.
+> **Status:** Local draft only. Review before opening an issue or PR on `bnb-chain/bsc`.
 
-## Proposed PR Title
-`core/vm: add deterministic BEP-736 post-quantum precompile test vectors (0x71, 0x72)`
+## Proposed PR / Issue Title
 
-## Motivation
+`core/vm: expand BEP-736 ML-DSA-65 & SLH-DSA-SHA2-128s precompile conformance vectors`
 
-BEP-736 §7 (*Security Considerations*) notes:
+## Summary
+
+BEP-736 §7 states:
 
 > *"Clients must agree on verification results, including malformed inputs. Architecture-specific optimizations must preserve the FIPS verification rules."*
 
-Currently `core/vm/contracts_pq_test.go` tests `MLDSA65VERIFY` (`0x71`) and `SLHDSASHA2128SVERIFY` (`0x72`) with randomly generated keypairs and 4 malformed inputs (nil, -1 byte, +1 byte, flipped message bit). Adding static JSON test vectors in `core/vm/testdata/precompiles/` — matching the exact format already used by `p256Verify.json` (`Input`, `Expected`, `Gas`, `Name`, `NoBenchmark`) — gives `bsc`, `reth-bsc`, and future client implementations a shared, deterministic regression suite covering:
+Right now `core/vm/contracts_pq_test.go` verifies freshly generated random keypairs plus a small set of malformed inputs. To make cross-client regression testing deterministic across `bnb-chain/bsc` (Geth/CIRCL) and `reth-bsc` (Rust), we built a **2,363-vector conformance suite** and exported ready-to-drop BSC-format JSON fixtures (`Input` / `Expected` / `Gas` / `Name` / `NoBenchmark`):
 
-1. **`core/vm/testdata/precompiles/mldsa65Verify.json` (89 vectors):**
-   - All 53 exact-fit cases from C2SP Wycheproof `mldsa_65_verify_test.json` (48 valid `ManySteps` / `BoundaryCondition` + 5 invalid `InvalidHintsEncoding`).
-   - 5 deterministic local KATs (standard digest, all-zero message, all-0xFF message, alternating bits, ERC-4337 style digest).
-   - 9 strict length-malformed inputs (0 B, 1 B, 1,952 B, 1,984 B, 5,292 B, 5,294 B trailing 0x00/0xFF, 7,920 B, 10,000 B).
-   - 12 surgical single-bit flips spanning `PK.rho`, `PK.t1`, `Message`, `Sig.c~`, `Sig.z`, and `Sig.h`.
-   - 10 adversarial encodings (hint count 56 and 255, non-monotonic cumulative hint counts, non-zero unused hint padding, saturated `Sig.z`, valid signature with non-empty context, all-zero/all-0xFF 5,293 B payloads, `pk||sig||msg` wrong layout order, swapped public key).
+1. **`vectors/mldsa65Verify.json` (463 curated + strided vectors; 1,263 in full corpus):**
+   - All 53 exact-fit cases from C2SP Wycheproof `mldsa_65_verify_test.json` (48 valid + 5 invalid `InvalidHintsEncoding`) plus 114 adapted Wycheproof invalid cases (`InfinityNormViolation`, `ZeroPublicKey`, `InvalidHintsEncoding`, `ModifiedSignature`).
+   - 15 deterministic local KATs across 5 independent test-only keypairs.
+   - 20 strict length-malformed inputs (0 B to 10,000 B, including `±1`/`±2` boundaries and 7,920 B cross-algorithm payload).
+   - 61 structure-targeted mutations: `c~` mutations, crafted 20-bit `Sig.z` norm boundary violations (`±(γ1−β)` across all 5 polynomials), `Sig.h` hint encoding violations (overflow `> ω`, non-monotonic cumulative counts, unsorted/duplicate indices, non-zero unused padding), and `PK.rho`/`PK.t1`/context/layout adversarial cases.
+   - 1,000-position systematic single-bit-flip sweep across the full 5,293 B layout (200 strided in default BSC JSON; full 1,000 available with `--bsc-full`).
 
-2. **`core/vm/testdata/precompiles/slhdsaSha2128sVerify.json` (37 vectors):**
-   - 8 deterministic local KATs across 3 test-only keypairs and diverse 32-byte digests.
-   - 9 strict length-malformed inputs (0 B, 1 B, 32 B, 64 B, 7,919 B, 7,921 B trailing 0x00/0xFF, 5,293 B ML-DSA payload, 12,000 B).
-   - 12 surgical single-bit flips spanning `PK.seed`, `PK.root`, `Message`, `Sig.R`, `Sig.FORS`, and `Sig.HT`.
-   - 8 adversarial cases (valid signature with non-empty context, all-zero/all-0xFF 7,920 B payloads, wrong layout order, swapped public key, ML-DSA `rho` seed substituted as SLH-DSA pubkey, zeroed FORS, zeroed Hypertree).
+2. **`vectors/slhdsaSha2128sVerify.json` (300 curated + strided vectors; 1,100 in full corpus):**
+   - 15 deterministic local KATs across 5 independent test-only keypairs.
+   - 19 strict length-malformed inputs (0 B to 12,000 B, exact `SIG_FORS` / `SIG_HT` boundaries, and 5,293 B ML-DSA payload).
+   - 66 structure-targeted mutations covering `PK.seed`, `PK.root`, randomizer `R`, **all 14 FORS trees** (secret leaf + auth path per tree), **all 7 Hypertree layers** (`WOTS+` chain + `XMSS` auth path per layer), and adversarial swaps / non-empty context.
+   - 1,000-position systematic single-bit-flip sweep across the full 7,920 B layout (200 strided in default BSC JSON; full 1,000 available with `--bsc-full`).
 
-## Verification Done Beforehand
+## Verification Done Beforehand (29 December 2026)
 
-- Every vector's expected result was independently cross-checked with **Node.js 24 `node:crypto` (OpenSSL)** and **`@noble/post-quantum`** (0 disagreements).
-- All 126 vectors pass against **`bnb-chain/bsc` `core/vm`** (commit `51bc0a1`, `go test -v ./core/vm`, verifying both exact 32-byte output and exact `RequiredGas` = 9,000 / 30,000).
-- All 126 vectors pass against live **Chapel testnet** (block `#151,331,976`, `chainId 97`).
+- **Dual Spec Oracles:** All 2,363 vectors cross-verified with Node.js 24 `node:crypto` (OpenSSL FIPS 204/205) and `@noble/post-quantum` (**0 disagreements**).
+- **`bnb-chain/bsc` Go Reference (`core/vm`, commit `51bc0a1`):** **2,363 / 2,363 PASS** in 0.56s, verifying exact 32-byte returns and exact `RequiredGas` (9,000 / 30,000).
+- **Live Chapel Multi-Client Differential (block `#151,335,085`, `chainId 97`):**
+  - `Geth/v1.8.3-53be7110-20261217/linux-amd64/go1.26.12`: **2,363 / 2,363 PASS**.
+  - `reth-bsc/v1.0.1-287abd0/linux` (PublicNode): **2,363 / 2,363 PASS & AGREE** (**0 divergences** vs Geth).
+- **Exact Gas Binary Search (both Geth & reth-bsc):** Confirmed exact `9,000` (`0x71`) and `30,000` (`0x72`) fixed precompile gas on empty and short malformed inputs (returning 32-byte `0` without reverting), and exact EIP-7623 calldata floor on direct full-size calls.

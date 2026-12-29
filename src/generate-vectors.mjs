@@ -20,6 +20,8 @@ const WYCHEPROOF_LOCAL = "/tmp/wycheproof_mldsa65.json";
 const WYCHEPROOF_URL =
   "https://raw.githubusercontent.com/C2SP/wycheproof/main/testvectors_v1/mldsa_65_verify_test.json";
 
+const BSC_FULL = process.argv.includes("--bsc-full");
+
 // Derive exact ASN.1 SPKI prefixes from Node 24's OpenSSL once
 const ML_SPKI_PREFIX = crypto
   .generateKeyPairSync("ml-dsa-65")
@@ -31,7 +33,7 @@ const SLH_SPKI_PREFIX = crypto
   .publicKey.export({ type: "spki", format: "der" })
   .subarray(0, 18);
 
-function verifyNodeCrypto(algId, inputBytes) {
+export function verifyNodeCrypto(algId, inputBytes) {
   const spec = PRECOMPILES[algId];
   if (inputBytes.length !== spec.totalBytes) return false;
   const pk = inputBytes.subarray(0, spec.pkBytes);
@@ -50,7 +52,7 @@ function verifyNodeCrypto(algId, inputBytes) {
   }
 }
 
-function verifyNoble(algId, inputBytes) {
+export function verifyNoble(algId, inputBytes) {
   const spec = PRECOMPILES[algId];
   if (inputBytes.length !== spec.totalBytes) return false;
   const pk = inputBytes.subarray(0, spec.pkBytes);
@@ -66,18 +68,8 @@ function verifyNoble(algId, inputBytes) {
   }
 }
 
-function makeSnippet(bytes, centerOffset, radius = 16) {
-  const start = Math.max(0, centerOffset - radius);
-  const end = Math.min(bytes.length, centerOffset + radius + 1);
-  return {
-    start,
-    end,
-    hex: bytesToHex(bytes.subarray(start, end)),
-  };
-}
-
-function sha256(str) {
-  return new Uint8Array(crypto.createHash("sha256").update(str).digest());
+function sha256(data) {
+  return new Uint8Array(crypto.createHash("sha256").update(data).digest());
 }
 
 function deterministicSeed(label, len) {
@@ -93,6 +85,91 @@ function deterministicSeed(label, len) {
   return out;
 }
 
+function makeSnippet(bytes, centerOffset, radius = 12) {
+  const start = Math.max(0, centerOffset - radius);
+  const end = Math.min(bytes.length, centerOffset + radius + 1);
+  return { start, end, hex: bytesToHex(bytes.subarray(start, end)) };
+}
+
+/**
+ * Re-encodes one 20-bit coefficient in ML-DSA-65 Sig.z (FIPS 204 BitPack with gamma1 = 2^19).
+ * Encoded unsigned value u = gamma1 - coeff, in [0, 2*gamma1 - 1] = [0, 1048575].
+ */
+export function setMlDsaZCoeff(inputBytes, polyIdx, coeffIdx, targetCoeff) {
+  const GAMMA1 = 524288;
+  const uNew = GAMMA1 - targetCoeff;
+  if (uNew < 0 || uNew >= 1048576) {
+    throw new Error(`Invalid z coeff ${targetCoeff} -> u=${uNew}`);
+  }
+  const copy = new Uint8Array(inputBytes);
+  const group = Math.floor(coeffIdx / 4);
+  const slot = coeffIdx % 4;
+  const base = 2032 + polyIdx * 640 + group * 10;
+
+  // Unpack 4 x 20-bit values from 10 bytes
+  const u = [
+    copy[base] | (copy[base + 1] << 8) | ((copy[base + 2] & 0x0f) << 16),
+    (copy[base + 2] >> 4) | (copy[base + 3] << 4) | (copy[base + 4] << 12),
+    copy[base + 5] | (copy[base + 6] << 8) | ((copy[base + 7] & 0x0f) << 16),
+    (copy[base + 7] >> 4) | (copy[base + 8] << 4) | (copy[base + 9] << 12),
+  ];
+  u[slot] = uNew;
+
+  // Repack 4 x 20-bit values into 10 bytes
+  copy[base] = u[0] & 0xff;
+  copy[base + 1] = (u[0] >> 8) & 0xff;
+  copy[base + 2] = ((u[0] >> 16) & 0x0f) | ((u[1] & 0x0f) << 4);
+  copy[base + 3] = (u[1] >> 4) & 0xff;
+  copy[base + 4] = (u[1] >> 12) & 0xff;
+  copy[base + 5] = u[2] & 0xff;
+  copy[base + 6] = (u[2] >> 8) & 0xff;
+  copy[base + 7] = ((u[2] >> 16) & 0x0f) | ((u[3] & 0x0f) << 4);
+  copy[base + 8] = (u[3] >> 4) & 0xff;
+  copy[base + 9] = (u[3] >> 12) & 0xff;
+
+  const byteOffset = base + (slot < 2 ? slot * 2 : 5 + (slot - 2) * 2);
+  return { bytes: copy, byteOffset };
+}
+
+function buildEvenSweepPositions(spec, totalCount) {
+  const mustInclude = new Set();
+  // Include every byte of the compact structural regions
+  for (const r of spec.regions) {
+    const len = r.end - r.start;
+    if (len <= 64) {
+      for (let i = r.start; i < r.end; i++) mustInclude.add(i);
+    }
+  }
+  const largeRegions = spec.regions.filter((r) => r.end - r.start > 64);
+  const largeTotalLen = largeRegions.reduce((acc, r) => acc + (r.end - r.start), 0);
+  const remaining = Math.max(0, totalCount - mustInclude.size);
+
+  let allocated = 0;
+  for (let idx = 0; idx < largeRegions.length; idx++) {
+    const r = largeRegions[idx];
+    const len = r.end - r.start;
+    const share =
+      idx === largeRegions.length - 1
+        ? remaining - allocated
+        : Math.round((len / largeTotalLen) * remaining);
+    allocated += share;
+    if (share <= 0) continue;
+    for (let k = 0; k < share; k++) {
+      const pos = r.start + Math.floor((k * (len - 1)) / Math.max(1, share - 1));
+      mustInclude.add(pos);
+    }
+  }
+
+  // If rounding caused slight shortage, fill sequentially across large regions
+  let bytePos = 0;
+  while (mustInclude.size < totalCount && bytePos < spec.totalBytes) {
+    mustInclude.add(bytePos);
+    bytePos += 3;
+  }
+
+  return [...mustInclude].sort((a, b) => a - b).slice(0, totalCount);
+}
+
 async function loadWycheproof() {
   if (fs.existsSync(WYCHEPROOF_LOCAL)) {
     return JSON.parse(fs.readFileSync(WYCHEPROOF_LOCAL, "utf8"));
@@ -105,14 +182,31 @@ async function loadWycheproof() {
 }
 
 async function main() {
+  const t0 = Date.now();
   fs.mkdirSync(VECTORS_DIR, { recursive: true });
   fs.mkdirSync(WEB_DATA_DIR, { recursive: true });
 
   const wp = await loadWycheproof();
+  const baseInputs = {};
   const vectors = [];
+  const fullBsc = { mldsa65: [], slhdsa: [] };
+  const curatedBsc = { mldsa65: [], slhdsa: [] };
   let disagreements = 0;
 
-  function addVector({ alg, id, name, category, source, why, inputBytes, expectedBool, mutation = null }) {
+  function addVector({
+    alg,
+    id,
+    name,
+    category,
+    source,
+    why,
+    inputBytes,
+    expectedBool,
+    mutation = null,
+    curated = true,
+    includeInBsc = true,
+    delta = null, // { baseId, patches }
+  }) {
     const spec = PRECOMPILES[alg];
     const nodeOk = verifyNodeCrypto(alg, inputBytes);
     const nobleOk = verifyNoble(alg, inputBytes);
@@ -121,958 +215,825 @@ async function main() {
       disagreements++;
       console.error(`[DISAGREEMENT] ${id}: node=${nodeOk} noble=${nobleOk} expected=${expectedBool}`);
     }
-    if (expectedBool !== undefined && (nodeOk !== expectedBool || nobleOk !== expectedBool)) {
-      console.error(`[SPEC MISMATCH] ${id}: expected=${expectedBool} node=${nodeOk} noble=${nobleOk}`);
-      process.exitCode = 1;
+    if (nodeOk !== expectedBool || nobleOk !== expectedBool) {
+      throw new Error(`Oracle mismatch on ${id}: expected=${expectedBool}, node=${nodeOk}, noble=${nobleOk}`);
     }
-    const agreedBool = nodeOk && nobleOk;
-    vectors.push({
+
+    const expectedHex = expectedBool ? TRUE_32 : FALSE_32;
+    const region = mutation?.offset !== undefined ? findRegion(alg, mutation.offset) : null;
+
+    const vec = {
       id,
       alg,
       precompile: spec.name,
       address: spec.address,
-      shortAddress: spec.shortAddress,
-      gas: spec.gas,
-      name,
       category,
       source,
+      name,
       why,
-      inputBytesLen: inputBytes.length,
-      expected: agreedBool ? TRUE_32 : FALSE_32,
-      expectedBool: agreedBool,
-      verifiers: {
-        nodeCrypto: nodeOk,
-        noblePostQuantum: nobleOk,
-        agreed: !disagree,
-      },
-      mutation,
-      input: bytesToHex(inputBytes),
-    });
+      curated,
+      inputBytes: inputBytes.length,
+      expectedBool,
+      expected: expectedHex,
+      gas: spec.gas,
+      oracles: { nodeCrypto: nodeOk, noble: nobleOk, agree: !disagree },
+      mutation: mutation
+        ? {
+            ...mutation,
+            regionKey: region?.key ?? mutation.regionKey ?? null,
+            regionLabel: region?.label ?? mutation.regionLabel ?? null,
+          }
+        : null,
+    };
+
+    if (delta) {
+      vec.baseId = delta.baseId;
+      vec.patches = delta.patches;
+    } else {
+      vec.input = bytesToHex(inputBytes);
+    }
+
+    vectors.push(vec);
+
+    const bscEntry = {
+      Input: delta ? bytesToHex(inputBytes) : vec.input,
+      Expected: expectedHex,
+      Gas: spec.gas,
+      Name: name,
+      NoBenchmark: !expectedBool,
+    };
+    fullBsc[alg].push(bscEntry);
+    if (includeInBsc) {
+      curatedBsc[alg].push(bscEntry);
+    }
   }
 
   // =========================================================================
-  // 1. ML-DSA-65 (0x71) — Wycheproof exact-fit cases (53 total: 48 valid, 5 invalid)
+  // 1. ML-DSA-65 (0x71)
   // =========================================================================
+  console.log("Generating ML-DSA-65 vectors...");
+
+  // 1a. Wycheproof: all 53 exact-fit + all adaptable invalid cases (pk=1952B, sig=3309B)
+  let wpExactValid = 0;
+  let wpExactInvalid = 0;
+  let wpAdaptedInvalid = 0;
   for (const group of wp.testGroups) {
-    const pkHex = group.publicKey || "";
-    if (pkHex.length !== 1952 * 2) continue;
-    const pkBytes = hexToBytes(pkHex);
+    const pkBytes = hexToBytes(group.publicKey || "");
+    if (pkBytes.length !== 1952) continue;
     for (const tc of group.tests) {
-      const msgHex = tc.msg || "";
-      const sigHex = tc.sig || "";
-      const ctxHex = tc.ctx || "";
-      if (msgHex.length !== 32 * 2 || sigHex.length !== 3309 * 2 || ctxHex.length !== 0) {
-        continue;
+      const msgBytes = hexToBytes(tc.msg || "");
+      const sigBytes = hexToBytes(tc.sig || "");
+      const ctxBytes = hexToBytes(tc.ctx || "");
+      if (sigBytes.length !== 3309) continue;
+
+      const flags = tc.flags || [];
+      if (msgBytes.length === 32 && ctxBytes.length === 0) {
+        const isValid = tc.result === "valid";
+        const inputBytes = concatBytes(pkBytes, msgBytes, sigBytes);
+        const cat = isValid ? "wycheproof-valid" : "wycheproof-invalid";
+        if (isValid) wpExactValid++;
+        else wpExactInvalid++;
+        const isHint = flags.includes("InvalidHintsEncoding");
+        addVector({
+          alg: "mldsa65",
+          id: `mldsa65-wp-${tc.tcId}`,
+          name: `wycheproof tc${tc.tcId} (${flags.join(",") || tc.result})`,
+          category: cat,
+          source: "C2SP Wycheproof mldsa_65_verify_test.json",
+          why: tc.comment || `Wycheproof ${flags.join(", ") || tc.result} exact 32-byte message test`,
+          inputBytes,
+          expectedBool: isValid,
+          curated: !isValid || wpExactValid <= 12,
+          mutation: isHint ? { type: "hint-encoding", offset: 5232, regionKey: "sig_h", regionLabel: "Sig.h (61 B)" } : null,
+        });
+      } else if (tc.result === "invalid" && ctxBytes.length === 0) {
+        // Adapt invalid Wycheproof cases (InfinityNormViolation, InvalidHintsEncoding,
+        // ModifiedSignature, ZeroPublicKey InvalidSignature) to fixed 32-byte BEP-736 message
+        const adaptedMsg = sha256(msgBytes);
+        const inputBytes = concatBytes(pkBytes, adaptedMsg, sigBytes);
+        wpAdaptedInvalid++;
+        const isNorm = flags.includes("InfinityNormViolation");
+        const isHint = flags.includes("InvalidHintsEncoding");
+        const isZeroPk = flags.includes("ZeroPublicKey");
+        const mut = isNorm
+          ? { type: "z-norm-violation", offset: 2032, regionKey: "sig_z", regionLabel: "Sig.z (3,200 B)" }
+          : isHint
+            ? { type: "hint-encoding", offset: 5232, regionKey: "sig_h", regionLabel: "Sig.h (61 B)" }
+            : isZeroPk
+              ? { type: "zero-pk", offset: 32, regionKey: "pk_t1", regionLabel: "PK.t1 (1,920 B)" }
+              : { type: "modified-sig", offset: 1984, regionKey: "sig_ctilde", regionLabel: "Sig.c~ (48 B)" };
+        addVector({
+          alg: "mldsa65",
+          id: `mldsa65-wp-adapted-${tc.tcId}`,
+          name: `wycheproof adapted tc${tc.tcId} (${flags.join(",") || "invalid"})`,
+          category: "wycheproof-invalid-adapted",
+          source: "C2SP Wycheproof (adapted to 32B msg)",
+          why: `${tc.comment || flags.join(", ")} — Wycheproof pk+sig with 32B SHA-256(msg) for BEP-736 fixed-length input`,
+          inputBytes,
+          expectedBool: false,
+          curated: wpAdaptedInvalid <= 16,
+          mutation: mut,
+        });
       }
-      const msgBytes = hexToBytes(msgHex);
-      const sigBytes = hexToBytes(sigHex);
-      const inputBytes = concatBytes(pkBytes, msgBytes, sigBytes);
-      const isValid = tc.result === "valid";
-      const flagsStr = (tc.flags || []).join(", ");
-      const comment = tc.comment || flagsStr || "Wycheproof vector";
+    }
+  }
+  console.log(`  Wycheproof: ${wpExactValid} exact valid, ${wpExactInvalid} exact invalid, ${wpAdaptedInvalid} adapted invalid`);
+
+  // 1b. Local deterministic ML-DSA-65 KATs (5 independent keypairs x 3 messages = 15 valid)
+  const mlKeys = Array.from({ length: 5 }, (_, i) =>
+    ml_dsa65.keygen(deterministicSeed(`mldsa65-kp-${i}`, 32))
+  );
+  const mlMsgs = [
+    { label: "standard-digest", bytes: sha256("BEP-736 ML-DSA-65 conformance digest #1") },
+    { label: "all-zero-msg", bytes: new Uint8Array(32) },
+    { label: "all-ff-msg", bytes: new Uint8Array(32).fill(0xff) },
+    { label: "alt-aa55-msg", bytes: Uint8Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 0xaa : 0x55)) },
+    { label: "erc4337-userop", bytes: sha256("ERC-4337 UserOpHash chainId=97 nonce=42") },
+  ];
+
+  const mlValidInputs = [];
+  for (let ki = 0; ki < mlKeys.length; ki++) {
+    for (let mi = 0; mi < 3; mi++) {
+      const m = mlMsgs[(ki + mi) % mlMsgs.length];
+      const sig = ml_dsa65.sign(m.bytes, mlKeys[ki].secretKey);
+      const input = concatBytes(mlKeys[ki].publicKey, m.bytes, sig);
+      mlValidInputs.push({ ki, mi, m, sig, input });
       addVector({
         alg: "mldsa65",
-        id: `mldsa65-wp-${String(tc.tcId).padStart(3, "0")}`,
-        name: `wycheproof/mldsa_65_verify_test.json #${tc.tcId}: ${comment}`,
-        category: isValid ? "wycheproof-valid" : "wycheproof-invalid",
-        source: `C2SP Wycheproof ML-DSA-65 tcId #${tc.tcId}`,
-        why: isValid
-          ? `Official Wycheproof valid case (${flagsStr}): checks FIPS 204 acceptance on non-trivial signing/boundary edge cases.`
-          : `Official Wycheproof invalid case (${flagsStr}): checks strict FIPS 204 rejection of malformed hint encodings.`,
-        inputBytes,
-        expectedBool: isValid,
-        mutation: isValid
-          ? null
-          : {
-              kind: "wycheproof-invalid-hints",
-              region: "sig_h",
-              offset: 5232,
-              detail: `Wycheproof flags: ${flagsStr}`,
-              snippet: makeSnippet(inputBytes, 5262, 30),
-            },
+        id: `mldsa65-kat-kp${ki}-m${mi}`,
+        name: `local kat kp${ki} ${m.label}`,
+        category: "local-kat-valid",
+        source: "Local deterministic KAT (test-only seed)",
+        why: `Valid Pure ML-DSA-65 signature (empty context) from deterministic test keypair #${ki} over ${m.label}`,
+        inputBytes: input,
+        expectedBool: true,
+        curated: ki < 2 || mi === 0,
       });
     }
   }
 
-  // =========================================================================
-  // 2. ML-DSA-65 (0x71) — Local deterministic KATs (test-only seeds)
-  // =========================================================================
-  const mlKeyA = ml_dsa65.keygen(deterministicSeed("mldsa65-key-A", 32));
-  const mlKeyB = ml_dsa65.keygen(deterministicSeed("mldsa65-key-B", 32));
+  const mlBase = mlValidInputs[0].input;
+  const mlBase2 = mlValidInputs[3].input; // different keypair
+  baseInputs["mldsa65-base"] = bytesToHex(mlBase);
 
-  const mlKatSpecs = [
-    {
-      suffix: "std",
-      label: "standard SHA-256 digest",
-      key: mlKeyA,
-      msg: sha256("BEP-736 ML-DSA-65 conformance message #1"),
-      why: "Baseline deterministic valid ML-DSA-65 signature over a 32-byte digest with empty context.",
-    },
-    {
-      suffix: "all-zero-msg",
-      label: "all-zero 32-byte message",
-      key: mlKeyA,
-      msg: new Uint8Array(32).fill(0x00),
-      why: "Verifies that an all-zero 32-byte message (0x00..00) is accepted and not confused with empty input.",
-    },
-    {
-      suffix: "all-ff-msg",
-      label: "all-0xFF 32-byte message",
-      key: mlKeyA,
-      msg: new Uint8Array(32).fill(0xff),
-      why: "Verifies that an all-0xFF 32-byte message passes cleanly with no signed-byte overflow issues.",
-    },
-    {
-      suffix: "alternating-msg",
-      label: "alternating 0xAA/0x55 message",
-      key: mlKeyB,
-      msg: Uint8Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 0xaa : 0x55)),
-      why: "Second independent test-only keypair signing an alternating bit-pattern digest.",
-    },
-    {
-      suffix: "erc4337-userop",
-      label: "ERC-4337 style UserOp hash",
-      key: mlKeyB,
-      msg: sha256("eip4337:bsc:chain97:userop:nonce0"),
-      why: "Simulates BEP-736's motivating ERC-4337 smart account UserOperation digest verification.",
-    },
+  // 1c. ML-DSA-65 Length malformed edge cases (20)
+  const mlLengths = [
+    { len: 0, label: "empty-0B", bytes: new Uint8Array(0) },
+    { len: 1, label: "single-byte-1B", bytes: new Uint8Array([0x01]) },
+    { len: 2, label: "two-bytes-2B", bytes: new Uint8Array([0x01, 0x02]) },
+    { len: 31, label: "31B-short-of-rho", bytes: mlBase.subarray(0, 31) },
+    { len: 32, label: "32B-rho-only", bytes: mlBase.subarray(0, 32) },
+    { len: 33, label: "33B-rho-plus-1", bytes: mlBase.subarray(0, 33) },
+    { len: 64, label: "64B-header-only", bytes: mlBase.subarray(0, 64) },
+    { len: 1951, label: "1951B-pk-minus-1", bytes: mlBase.subarray(0, 1951) },
+    { len: 1952, label: "1952B-pk-only", bytes: mlBase.subarray(0, 1952) },
+    { len: 1953, label: "1953B-pk-plus-1", bytes: mlBase.subarray(0, 1953) },
+    { len: 1983, label: "1983B-pk-msg-minus-1", bytes: mlBase.subarray(0, 1983) },
+    { len: 1984, label: "1984B-pk-msg-no-sig", bytes: mlBase.subarray(0, 1984) },
+    { len: 1985, label: "1985B-pk-msg-plus-1", bytes: mlBase.subarray(0, 1985) },
+    { len: 5291, label: "5291B-minus-2", bytes: mlBase.subarray(0, 5291) },
+    { len: 5292, label: "5292B-minus-1", bytes: mlBase.subarray(0, 5292) },
+    { len: 5294, label: "5294B-plus-1-zero", bytes: concatBytes(mlBase, new Uint8Array([0x00])) },
+    { len: 5294, label: "5294B-plus-1-ff", bytes: concatBytes(mlBase, new Uint8Array([0xff])) },
+    { len: 5295, label: "5295B-plus-2", bytes: concatBytes(mlBase, new Uint8Array([0x00, 0x01])) },
+    { len: 7920, label: "7920B-slhdsa-size", bytes: concatBytes(mlBase, new Uint8Array(7920 - 5293).fill(0x42)) },
+    { len: 10000, label: "10000B-oversized", bytes: concatBytes(mlBase, new Uint8Array(10000 - 5293).fill(0x11)) },
   ];
-
-  let mlBaseInput = null;
-  let mlBaseSig = null;
-  let mlBaseMsg = null;
-
-  for (const k of mlKatSpecs) {
-    const sig = ml_dsa65.sign(k.msg, k.key.secretKey);
-    const inputBytes = concatBytes(k.key.publicKey, k.msg, sig);
-    if (!mlBaseInput) {
-      mlBaseInput = inputBytes;
-      mlBaseSig = sig;
-      mlBaseMsg = k.msg;
-    }
+  for (const item of mlLengths) {
     addVector({
       alg: "mldsa65",
-      id: `mldsa65-kat-${k.suffix}`,
-      name: `local-kat/mldsa65 ${k.label}`,
-      category: "local-kat-valid",
-      source: "Local deterministic KAT (test-only seed, cross-checked Node 24 + @noble/post-quantum)",
-      why: k.why,
-      inputBytes,
-      expectedBool: true,
-    });
-  }
-
-  // =========================================================================
-  // 3. ML-DSA-65 (0x71) — Length malformed cases
-  // =========================================================================
-  const mlLengthCases = [
-    {
-      suffix: "empty",
-      label: "empty input (0 bytes)",
-      bytes: new Uint8Array(0),
-      why: "BEP-736 §4.2/§4.3: empty calldata must return 32-byte 0 without reverting.",
-    },
-    {
-      suffix: "1byte",
-      label: "single byte input (1 byte)",
-      bytes: new Uint8Array([0x01]),
-      why: "Minimal non-empty malformed calldata; must return 0 without panic or revert.",
-    },
-    {
-      suffix: "pk-only",
-      label: "public key only (1,952 bytes)",
-      bytes: mlBaseInput.subarray(0, 1952),
-      why: "Truncated right at the public key boundary (missing message and signature).",
-    },
-    {
-      suffix: "pk-msg-only",
-      label: "public key + message only (1,984 bytes)",
-      bytes: mlBaseInput.subarray(0, 1984),
-      why: "Truncated right at the message boundary (missing 3,309-byte signature).",
-    },
-    {
-      suffix: "minus-1",
-      label: "truncated by 1 byte (5,292 bytes)",
-      bytes: mlBaseInput.subarray(0, 5292),
-      why: "Off-by-one short input: valid prefix missing only the final byte.",
-    },
-    {
-      suffix: "plus-1-zero",
-      label: "trailing 0x00 byte (5,294 bytes)",
-      bytes: concatBytes(mlBaseInput, new Uint8Array([0x00])),
-      why: "Off-by-one long input with trailing zero: BEP-736 forbids trailing bytes.",
-    },
-    {
-      suffix: "plus-1-ff",
-      label: "trailing 0xFF byte (5,294 bytes)",
-      bytes: concatBytes(mlBaseInput, new Uint8Array([0xff])),
-      why: "Off-by-one long input with trailing 0xFF byte: ensures no silent slice truncation.",
-    },
-    {
-      suffix: "slhdsa-len",
-      label: "SLH-DSA length sent to 0x71 (7,920 bytes)",
-      bytes: concatBytes(mlBaseInput, new Uint8Array(7920 - 5293)),
-      why: "Cross-precompile length confusion: 7,920-byte payload sent to ML-DSA-65 address 0x71.",
-    },
-    {
-      suffix: "oversized-10k",
-      label: "oversized input (10,000 bytes)",
-      bytes: concatBytes(mlBaseInput, new Uint8Array(10000 - 5293)),
-      why: "Large oversized payload verifying fixed gas rejection and clean 0 return.",
-    },
-  ];
-
-  for (const lc of mlLengthCases) {
-    addVector({
-      alg: "mldsa65",
-      id: `mldsa65-len-${lc.suffix}`,
-      name: `length/mldsa65 ${lc.label}`,
+      id: `mldsa65-len-${item.label}`,
+      name: `length malformed ${item.label} (${item.bytes.length} B)`,
       category: "length-malformed",
-      source: "BEP-736 §4.2 strict length suite",
-      why: lc.why,
-      inputBytes: lc.bytes,
+      source: "BEP-736 §4.2 exact-length enforcement",
+      why: `BEP-736 requires exact 5,293-byte input; ${item.bytes.length} B must return 32-byte 0 without reverting`,
+      inputBytes: item.bytes,
       expectedBool: false,
-      mutation: {
-        kind: "length",
-        expectedLen: 5293,
-        actualLen: lc.bytes.length,
-        lengthDelta: lc.bytes.length - 5293,
-        region: "length",
-        offset: Math.min(lc.bytes.length, 5293),
-        detail: `Expected 5,293 B, got ${lc.bytes.length.toLocaleString()} B (delta ${lc.bytes.length - 5293 >= 0 ? "+" : ""}${lc.bytes.length - 5293} B)`,
-      },
+      curated: true,
     });
   }
 
-  // =========================================================================
-  // 4. ML-DSA-65 (0x71) — Single bit-flip mutations across all structural regions
-  // =========================================================================
-  const mlBitflips = [
-    { suffix: "pk-rho-start", offset: 0, mask: 0x01, label: "PK.rho byte 0 bit 0" },
-    { suffix: "pk-rho-end", offset: 31, mask: 0x80, label: "PK.rho byte 31 bit 7" },
-    { suffix: "pk-t1-start", offset: 32, mask: 0x01, label: "PK.t1 byte 32 bit 0" },
-    { suffix: "pk-t1-mid", offset: 976, mask: 0x10, label: "PK.t1 byte 976 bit 4" },
-    { suffix: "pk-t1-end", offset: 1951, mask: 0x80, label: "PK.t1 byte 1951 bit 7" },
-    { suffix: "msg-start", offset: 1952, mask: 0x01, label: "Message byte 0 bit 0" },
-    { suffix: "msg-mid", offset: 1967, mask: 0x08, label: "Message byte 15 bit 3" },
-    { suffix: "msg-end", offset: 1983, mask: 0x80, label: "Message byte 31 bit 7" },
-    { suffix: "sig-ctilde-start", offset: 1984, mask: 0x01, label: "Sig.c~ byte 0 bit 0" },
-    { suffix: "sig-z-start", offset: 2032, mask: 0x04, label: "Sig.z byte 0 bit 2" },
-    { suffix: "sig-z-mid", offset: 3600, mask: 0x40, label: "Sig.z mid byte 3600 bit 6" },
-    { suffix: "sig-h-end", offset: 5292, mask: 0x01, label: "Sig.h final hint count byte 5292 bit 0" },
-  ];
+  // 1d. ML-DSA-65 Structure-targeted mutations
+  // -- c~ challenge mutations (6)
+  {
+    const cCases = [
+      { id: "ctilde-zero", name: "c~ all zero", fn: (b) => b.fill(0x00, 1984, 2032), off: 1984 },
+      { id: "ctilde-ff", name: "c~ all 0xFF", fn: (b) => b.fill(0xff, 1984, 2032), off: 1984 },
+      { id: "ctilde-first-inv", name: "c~ byte 0 inverted", fn: (b) => { b[1984] ^= 0xff; }, off: 1984 },
+      { id: "ctilde-mid-inv", name: "c~ byte 24 inverted", fn: (b) => { b[2008] ^= 0xff; }, off: 2008 },
+      { id: "ctilde-last-inv", name: "c~ byte 47 inverted", fn: (b) => { b[2031] ^= 0xff; }, off: 2031 },
+      { id: "ctilde-swapped", name: "c~ swapped from another valid sig", fn: (b) => { b.set(mlBase2.subarray(1984, 2032), 1984); }, off: 1984 },
+    ];
+    for (const c of cCases) {
+      const copy = new Uint8Array(mlBase);
+      c.fn(copy);
+      addVector({
+        alg: "mldsa65",
+        id: `mldsa65-struct-${c.id}`,
+        name: `structure ${c.name}`,
+        category: "structure-ctilde",
+        source: "FIPS 204 challenge commitment c~",
+        why: `Mutates challenge commitment c~ (${c.name}); must fail c~ recomputation`,
+        inputBytes: copy,
+        expectedBool: false,
+        mutation: { type: "structure", offset: c.off, snippet: makeSnippet(copy, c.off) },
+      });
+    }
+  }
 
-  for (const bf of mlBitflips) {
-    const mutated = new Uint8Array(mlBaseInput);
-    const orig = mutated[bf.offset];
-    mutated[bf.offset] = orig ^ bf.mask;
-    const reg = findRegion("mldsa65", bf.offset);
+  // -- z infinity-norm boundary violations via exact 20-bit re-encoding (20)
+  {
+    const zBound = 524092; // gamma1 - beta = 524288 - 196
+    const zSpecs = [
+      // Exact +bound across all 5 polynomials
+      ...[0, 1, 2, 3, 4].map((p) => ({ id: `z-pos-bound-p${p}-c0`, p, c: 0, val: zBound, desc: `z[${p}][0] = +(gamma1-beta) = +${zBound} (exact bound violation)` })),
+      // Exact -bound across all 5 polynomials
+      ...[0, 1, 2, 3, 4].map((p) => ({ id: `z-neg-bound-p${p}-c0`, p, c: 0, val: -zBound, desc: `z[${p}][0] = -(gamma1-beta) = -${zBound} (exact negative bound violation)` })),
+      // Mid and last coefficients
+      { id: "z-pos-bound-p0-c127", p: 0, c: 127, val: zBound, desc: `z[0][127] = +${zBound} (mid coeff exact bound)` },
+      { id: "z-pos-bound-p0-c255", p: 0, c: 255, val: zBound, desc: `z[0][255] = +${zBound} (last coeff exact bound)` },
+      { id: "z-neg-bound-p4-c255", p: 4, c: 255, val: -zBound, desc: `z[4][255] = -${zBound} (final poly final coeff negative bound)` },
+      // Over-bound by 1 and extremes
+      { id: "z-over-pos-1", p: 1, c: 17, val: zBound + 1, desc: `z[1][17] = +(gamma1-beta+1) = +${zBound + 1}` },
+      { id: "z-over-neg-1", p: 2, c: 42, val: -(zBound + 1), desc: `z[2][42] = -(gamma1-beta+1) = -${zBound + 1}` },
+      { id: "z-extreme-max-gamma1", p: 0, c: 0, val: 524288, desc: "z[0][0] = +gamma1 (encoded u=0, max positive)" },
+      { id: "z-extreme-min-neg", p: 3, c: 99, val: -524287, desc: "z[3][99] = -(gamma1-1) (encoded u=1048575, max negative)" },
+      // Just inside norm bound (passes norm check, must fail c~ check)
+      { id: "z-inside-bound-pos", p: 0, c: 0, val: zBound - 1, desc: `z[0][0] = +(gamma1-beta-1) = +${zBound - 1} (passes norm check, fails commitment)` },
+      { id: "z-inside-bound-neg", p: 4, c: 128, val: -(zBound - 1), desc: `z[4][128] = -(gamma1-beta-1) = -${zBound - 1} (passes norm check, fails commitment)` },
+    ];
+    for (const zs of zSpecs) {
+      const { bytes, byteOffset } = setMlDsaZCoeff(mlBase, zs.p, zs.c, zs.val);
+      addVector({
+        alg: "mldsa65",
+        id: `mldsa65-struct-${zs.id}`,
+        name: `structure ${zs.id}`,
+        category: "structure-z-norm",
+        source: "FIPS 204 ||z||_inf < gamma1 - beta crafted re-encoding",
+        why: zs.desc,
+        inputBytes: bytes,
+        expectedBool: false,
+        mutation: { type: "z-norm", offset: byteOffset, poly: zs.p, coeff: zs.c, value: zs.val, snippet: makeSnippet(bytes, byteOffset) },
+      });
+    }
+    // Also all-zero and all-FF z
+    for (const [tag, fill] of [["z-all-zero", 0x00], ["z-all-ff", 0xff]]) {
+      const copy = new Uint8Array(mlBase);
+      copy.fill(fill, 2032, 5232);
+      addVector({
+        alg: "mldsa65",
+        id: `mldsa65-struct-${tag}`,
+        name: `structure ${tag}`,
+        category: "structure-z-norm",
+        source: "FIPS 204 Sig.z degenerate fill",
+        why: `Entire 3,200-byte Sig.z filled with 0x${fill.toString(16).padStart(2, "0")}`,
+        inputBytes: copy,
+        expectedBool: false,
+        mutation: { type: "z-norm", offset: 2032, snippet: makeSnippet(copy, 2032) },
+      });
+    }
+  }
+
+  // -- Hint vector h malformations (22)
+  {
+    const H_START = 5232;
+    const hCases = [
+      {
+        id: "h-count-56-overflow",
+        why: "Cumulative hint count y[5] = 56 (> omega = 55)",
+        fn: (b) => { b[H_START + 60] = 56; },
+        off: H_START + 60,
+      },
+      {
+        id: "h-count-57-overflow",
+        why: "Cumulative hint count y[5] = 57 (> omega = 55)",
+        fn: (b) => { b[H_START + 60] = 57; },
+        off: H_START + 60,
+      },
+      {
+        id: "h-count-128-overflow",
+        why: "Cumulative hint count y[5] = 128 (> omega = 55)",
+        fn: (b) => { b[H_START + 60] = 128; },
+        off: H_START + 60,
+      },
+      {
+        id: "h-count-255-overflow",
+        why: "Cumulative hint count y[5] = 255 (> omega = 55)",
+        fn: (b) => { b[H_START + 60] = 255; },
+        off: H_START + 60,
+      },
+      {
+        id: "h-poly0-count-56",
+        why: "First polynomial hint count y[0] = 56 (> omega = 55)",
+        fn: (b) => { b[H_START + 55] = 56; },
+        off: H_START + 55,
+      },
+      // Non-monotonic cumulative counts at every poly boundary i=1..5
+      ...[1, 2, 3, 4, 5].map((i) => ({
+        id: `h-non-monotonic-poly${i}`,
+        why: `Non-monotonic hint cumulative count y[${i}] < y[${i - 1}] at poly boundary ${i}`,
+        fn: (b) => {
+          b.fill(0, H_START, H_START + 61);
+          for (let j = 0; j < 6; j++) b[H_START + 55 + j] = (j + 1) * 4;
+          for (let j = 0; j < 24; j++) b[H_START + j] = (j % 4) * 10 + 1;
+          b[H_START + 55 + i] = b[H_START + 55 + i - 1] - 1;
+        },
+        off: H_START + 55 + i,
+      })),
+      // Unsorted indices within poly 0, poly 2, poly 5
+      ...[0, 2, 5].map((p) => ({
+        id: `h-unsorted-indices-poly${p}`,
+        why: `Hint indices in polynomial ${p} are descending instead of strictly increasing`,
+        fn: (b) => {
+          b.fill(0, H_START, H_START + 61);
+          for (let j = 0; j < 6; j++) b[H_START + 55 + j] = (j + 1) * 3;
+          for (let j = 0; j < 18; j++) b[H_START + j] = (j % 3) * 20 + 5;
+          const base = p * 3;
+          b[H_START + base] = 90;
+          b[H_START + base + 1] = 40;
+          b[H_START + base + 2] = 100;
+        },
+        off: H_START + p * 3,
+      })),
+      // Duplicate indices within poly 0, poly 3, poly 5
+      ...[0, 3, 5].map((p) => ({
+        id: `h-duplicate-indices-poly${p}`,
+        why: `Duplicate hint index within polynomial ${p} (violates strict monotonicity h[j] > h[j-1])`,
+        fn: (b) => {
+          b.fill(0, H_START, H_START + 61);
+          for (let j = 0; j < 6; j++) b[H_START + 55 + j] = (j + 1) * 3;
+          for (let j = 0; j < 18; j++) b[H_START + j] = (j % 3) * 20 + 5;
+          const base = p * 3;
+          b[H_START + base] = 42;
+          b[H_START + base + 1] = 42;
+          b[H_START + base + 2] = 100;
+        },
+        off: H_START + p * 3,
+      })),
+      // Non-zero padding in unused hint slots (first unused, mid unused, last unused byte 54)
+      {
+        id: "h-nonzero-padding-first",
+        why: "Non-zero byte immediately after y[5] in unused hint padding area",
+        fn: (b) => {
+          const used = b[H_START + 60];
+          const slot = used < 55 ? used : 54;
+          if (used >= 55) b[H_START + 60] = 54;
+          b[H_START + slot] = 0x01;
+        },
+        off: H_START + 54,
+      },
+      {
+        id: "h-nonzero-padding-mid",
+        why: "Non-zero byte in middle of unused hint padding area",
+        fn: (b) => {
+          b.fill(0, H_START, H_START + 61);
+          for (let j = 0; j < 6; j++) b[H_START + 55 + j] = j + 1;
+          for (let j = 0; j < 6; j++) b[H_START + j] = 10;
+          b[H_START + 30] = 0x07;
+        },
+        off: H_START + 30,
+      },
+      {
+        id: "h-nonzero-padding-last",
+        why: "Non-zero byte at final unused slot index 54 (y[5] < 55)",
+        fn: (b) => {
+          b.fill(0, H_START, H_START + 61);
+          for (let j = 0; j < 6; j++) b[H_START + 55 + j] = j + 1;
+          for (let j = 0; j < 6; j++) b[H_START + j] = 10;
+          b[H_START + 54] = 0xff;
+        },
+        off: H_START + 54,
+      },
+      // Exact max valid hint count omega=55 (passes HintBitUnpack, fails verification)
+      {
+        id: "h-max-omega-55-valid-encoding",
+        why: "Exact omega=55 strictly sorted hints across 6 polys (valid HintBitUnpack encoding, invalid sig)",
+        fn: (b) => {
+          b.fill(0, H_START, H_START + 61);
+          const counts = [9, 18, 27, 36, 45, 55];
+          for (let j = 0; j < 6; j++) b[H_START + 55 + j] = counts[j];
+          let prev = 0;
+          for (let p = 0; p < 6; p++) {
+            const cnt = counts[p] - prev;
+            for (let k = 0; k < cnt; k++) b[H_START + prev + k] = k * 10 + 1;
+            prev = counts[p];
+          }
+        },
+        off: H_START + 60,
+      },
+      {
+        id: "h-all-zero",
+        why: "All 61 hint bytes zeroed (0 hints)",
+        fn: (b) => { b.fill(0x00, H_START, H_START + 61); },
+        off: H_START,
+      },
+      {
+        id: "h-all-ff",
+        why: "All 61 hint bytes set to 0xFF",
+        fn: (b) => { b.fill(0xff, H_START, H_START + 61); },
+        off: H_START,
+      },
+    ];
+    for (const hc of hCases) {
+      const copy = new Uint8Array(mlBase);
+      hc.fn(copy);
+      addVector({
+        alg: "mldsa65",
+        id: `mldsa65-struct-${hc.id}`,
+        name: `structure ${hc.id}`,
+        category: "structure-hints",
+        source: "FIPS 204 HintBitUnpack encoding rules",
+        why: hc.why,
+        inputBytes: copy,
+        expectedBool: false,
+        mutation: { type: "hint-encoding", offset: hc.off, snippet: makeSnippet(copy, hc.off) },
+      });
+    }
+  }
+
+  // -- PK.rho / PK.t1 & protocol adversarial mutations (12)
+  {
+    const nonEmptyCtxSig = ml_dsa65.sign(mlMsgs[0].bytes, mlKeys[0].secretKey, {
+      context: new TextEncoder().encode("BEP-736"),
+    });
+    const advCases = [
+      { id: "pk-rho-zero", bytes: (() => { const c = new Uint8Array(mlBase); c.fill(0, 0, 32); return c; })(), off: 0, why: "Zeroed 32-byte PK.rho matrix seed" },
+      { id: "pk-rho-ff", bytes: (() => { const c = new Uint8Array(mlBase); c.fill(0xff, 0, 32); return c; })(), off: 0, why: "0xFF-filled 32-byte PK.rho matrix seed" },
+      { id: "pk-t1-zero", bytes: (() => { const c = new Uint8Array(mlBase); c.fill(0, 32, 1952); return c; })(), off: 32, why: "Zeroed 1,920-byte PK.t1 polynomial vector" },
+      { id: "pk-t1-ff", bytes: (() => { const c = new Uint8Array(mlBase); c.fill(0xff, 32, 1952); return c; })(), off: 32, why: "0xFF-filled 1,920-byte PK.t1 polynomial vector" },
+      { id: "swapped-pk", bytes: concatBytes(mlKeys[1].publicKey, mlBase.subarray(1952)), off: 0, why: "Valid signature paired with a different ML-DSA-65 public key" },
+      { id: "swapped-z-only", bytes: (() => { const c = new Uint8Array(mlBase); c.set(mlBase2.subarray(2032, 5232), 2032); return c; })(), off: 2032, why: "Sig.z grafted from a different valid signature" },
+      { id: "swapped-h-only", bytes: (() => { const c = new Uint8Array(mlBase); c.set(mlBase2.subarray(5232, 5293), 5232); return c; })(), off: 5232, why: "Sig.h grafted from a different valid signature" },
+      { id: "non-empty-context", bytes: concatBytes(mlKeys[0].publicKey, mlMsgs[0].bytes, nonEmptyCtxSig), off: 1952, why: "Valid ML-DSA-65 signature with context='BEP-736'; precompile enforces empty context" },
+      { id: "wrong-layout-pk-sig-msg", bytes: concatBytes(mlBase.subarray(0, 1952), mlBase.subarray(1984), mlBase.subarray(1952, 1984)), off: 1952, why: "Wrong byte order pk||sig||msg instead of BEP-736 pk||msg||sig" },
+      { id: "all-zero-5293B", bytes: new Uint8Array(5293), off: 0, why: "All-zero 5,293-byte payload" },
+      { id: "all-ff-5293B", bytes: new Uint8Array(5293).fill(0xff), off: 0, why: "All-0xFF 5,293-byte payload" },
+      { id: "msg-swapped-other-valid", bytes: (() => { const c = new Uint8Array(mlBase); c.set(mlMsgs[1].bytes, 1952); return c; })(), off: 1952, why: "Valid pk+sig paired with a different 32-byte digest" },
+    ];
+    for (const a of advCases) {
+      addVector({
+        alg: "mldsa65",
+        id: `mldsa65-adv-${a.id}`,
+        name: `adversarial ${a.id}`,
+        category: "adversarial",
+        source: "BEP-736 §4.2 / FIPS 204 adversarial",
+        why: a.why,
+        inputBytes: a.bytes,
+        expectedBool: false,
+        mutation: { type: "adversarial", offset: a.off, snippet: makeSnippet(a.bytes, a.off) },
+      });
+    }
+  }
+
+  // 1e. ML-DSA-65 Systematic single-bit-flip sweep (1,000 positions across entire 5,293 B layout)
+  const mlSweepPositions = buildEvenSweepPositions(PRECOMPILES.mldsa65, 1000);
+  for (let i = 0; i < mlSweepPositions.length; i++) {
+    const offset = mlSweepPositions[i];
+    const bit = i % 8;
+    const mask = 1 << bit;
+    const mutated = new Uint8Array(mlBase);
+    mutated[offset] ^= mask;
+    const reg = findRegion("mldsa65", offset);
     addVector({
       alg: "mldsa65",
-      id: `mldsa65-flip-${bf.suffix}`,
-      name: `bitflip/mldsa65 ${bf.label}`,
-      category: "bitflip-mutation",
-      source: "Surgical single-bit mutation suite",
-      why: `Flips 1 bit (XOR 0x${bf.mask.toString(16).padStart(2, "0")}) at input offset ${bf.offset} inside ${reg.label}; must reject.`,
+      id: `mldsa65-flip-b${offset}-bit${bit}`,
+      name: `bitflip ${reg?.short || "byte"}@${offset} bit ${bit}`,
+      category: "bitflip-sweep",
+      source: "Systematic single-bit-flip sweep (1,000 positions)",
+      why: `Flips bit ${bit} (XOR 0x${mask.toString(16).padStart(2, "0")}) at byte ${offset} in ${reg?.label || "payload"}`,
       inputBytes: mutated,
       expectedBool: false,
+      curated: i % 50 === 0, // 20 curated representative bit-flips
+      includeInBsc: BSC_FULL || i % 5 === 0, // 200 bit-flips in default BSC JSON (1,000 with --bsc-full)
+      delta: { baseId: "mldsa65-base", patches: [[offset, mask]] },
       mutation: {
-        kind: "bitflip",
-        region: reg.key,
-        regionLabel: reg.label,
-        offset: bf.offset,
-        originalByte: orig,
-        mutatedByte: mutated[bf.offset],
-        xorMask: bf.mask,
-        detail: `Offset ${bf.offset} (${reg.label}): 0x${orig.toString(16).padStart(2, "0")} -> 0x${mutated[bf.offset].toString(16).padStart(2, "0")} (XOR 0x${bf.mask.toString(16).padStart(2, "0")})`,
-        snippet: makeSnippet(mutated, bf.offset, 16),
+        type: "bitflip",
+        offset,
+        bit,
+        xorMask: mask,
+        origByte: mlBase[offset],
+        mutByte: mutated[offset],
       },
     });
   }
 
   // =========================================================================
-  // 5. ML-DSA-65 (0x71) — Adversarial encodings & domain-separation edge cases
+  // 2. SLH-DSA-SHA2-128s (0x72)
   // =========================================================================
-  // 5a. Hint count > omega (55): last byte sig[3308] (input offset 5292) = 56
-  {
-    const m = new Uint8Array(mlBaseInput);
-    const orig = m[5292];
-    m[5292] = 56;
-    addVector({
-      alg: "mldsa65",
-      id: "mldsa65-adv-hint-overflow-56",
-      name: "adversarial/mldsa65 hint count = 56 (> omega=55)",
-      category: "encoding-adversarial",
-      source: "FIPS 204 HintBitUnpack boundary suite",
-      why: "Sets cumulative hint count to 56 (exceeds ML-DSA-65 max omega=55); tests strict HintBitUnpack rejection.",
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "encoding",
-        region: "sig_h",
-        regionLabel: "Sig.h (hints 61B)",
-        offset: 5292,
-        originalByte: orig,
-        mutatedByte: 56,
-        detail: "Set hint count byte [5292] to 56 (> omega=55)",
-        snippet: makeSnippet(m, 5292, 16),
-      },
-    });
-  }
-  // 5b. Hint count = 255
-  {
-    const m = new Uint8Array(mlBaseInput);
-    const orig = m[5292];
-    m[5292] = 0xff;
-    addVector({
-      alg: "mldsa65",
-      id: "mldsa65-adv-hint-overflow-ff",
-      name: "adversarial/mldsa65 hint count = 0xFF",
-      category: "encoding-adversarial",
-      source: "FIPS 204 HintBitUnpack boundary suite",
-      why: "Sets cumulative hint count to 255; catches unchecked uint8 slice indexing in hint unpackers.",
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "encoding",
-        region: "sig_h",
-        regionLabel: "Sig.h (hints 61B)",
-        offset: 5292,
-        originalByte: orig,
-        mutatedByte: 0xff,
-        detail: "Set hint count byte [5292] to 0xFF",
-        snippet: makeSnippet(m, 5292, 16),
-      },
-    });
-  }
-  // 5c. Non-monotonic hint cumulative counts: h[omega+0] = 20, h[omega+1] = 10
-  {
-    const m = new Uint8Array(mlBaseInput);
-    const base = 1984 + 3309 - 6; // 5287: start of 6 cumulative count bytes
-    const orig = m[base];
-    m[base] = 20;
-    m[base + 1] = 10;
-    addVector({
-      alg: "mldsa65",
-      id: "mldsa65-adv-hint-non-monotonic",
-      name: "adversarial/mldsa65 non-monotonic hint counts",
-      category: "encoding-adversarial",
-      source: "FIPS 204 HintBitUnpack ordering suite",
-      why: "Sets hint cumulative count k[0]=20 > k[1]=10; FIPS 204 requires non-decreasing cumulative counts.",
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "encoding",
-        region: "sig_h",
-        regionLabel: "Sig.h (hints 61B)",
-        offset: base,
-        originalByte: orig,
-        mutatedByte: 20,
-        detail: `Set h[omega+0]=20, h[omega+1]=10 at offsets ${base}..${base + 1}`,
-        snippet: makeSnippet(m, base, 16),
-      },
-    });
-  }
-  // 5d. Non-zero trailing padding in unused hint slots
-  {
-    const m = new Uint8Array(mlBaseInput);
-    const hintStart = 5232; // 1984 + 3248
-    const totalHints = m[5292];
-    const padOffset = hintStart + Math.min(totalHints, 54);
-    const orig = m[padOffset];
-    m[padOffset] = 0x01;
-    addVector({
-      alg: "mldsa65",
-      id: "mldsa65-adv-hint-nonzero-pad",
-      name: "adversarial/mldsa65 non-zero unused hint padding",
-      category: "encoding-adversarial",
-      source: "FIPS 204 HintBitUnpack malleability suite",
-      why: `Writes 0x01 into unused hint padding slot (offset ${padOffset}); prevents signature malleability.`,
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "encoding",
-        region: "sig_h",
-        regionLabel: "Sig.h (hints 61B)",
-        offset: padOffset,
-        originalByte: orig,
-        mutatedByte: 0x01,
-        detail: `Non-zero byte 0x01 in unused hint padding slot at offset ${padOffset}`,
-        snippet: makeSnippet(m, padOffset, 16),
-      },
-    });
-  }
-  // 5e. Signature z polynomial saturated to 0xFF (norm bound violation)
-  {
-    const m = new Uint8Array(mlBaseInput);
-    for (let i = 2032; i < 2064; i++) m[i] = 0xff;
-    addVector({
-      alg: "mldsa65",
-      id: "mldsa65-adv-z-norm-overflow",
-      name: "adversarial/mldsa65 Sig.z high-bit / norm saturation",
-      category: "encoding-adversarial",
-      source: "FIPS 204 ||z||_inf < gamma1 - beta suite",
-      why: "Saturates first 32 bytes of Sig.z to 0xFF to exercise z-coefficient infinity-norm rejection.",
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "encoding",
-        region: "sig_z",
-        regionLabel: "Sig.z (3200B)",
-        offset: 2032,
-        originalByte: mlBaseInput[2032],
-        mutatedByte: 0xff,
-        detail: "Filled Sig.z bytes [2032..2063] with 0xFF",
-        snippet: makeSnippet(m, 2048, 20),
-      },
-    });
-  }
-  // 5f. Non-empty context signature (BEP-736 requires Pure mode with empty context)
-  {
-    const ctxSig = ml_dsa65.sign(mlBaseMsg, mlKeyA.secretKey, {
-      context: new TextEncoder().encode("BEP-736-ctx"),
-    });
-    const m = concatBytes(mlKeyA.publicKey, mlBaseMsg, ctxSig);
-    addVector({
-      alg: "mldsa65",
-      id: "mldsa65-adv-nonempty-ctx",
-      name: "adversarial/mldsa65 valid signature with non-empty context",
-      category: "encoding-adversarial",
-      source: "BEP-736 §4.2 empty-context domain separation",
-      why: "Valid FIPS 204 signature signed with context='BEP-736-ctx'; BEP-736 enforces empty context so 0x71 must return 0.",
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "domain-separation",
-        region: "sig_ctilde",
-        regionLabel: "Sig.c~ (48B)",
-        offset: 1984,
-        detail: "Signed with non-empty context 'BEP-736-ctx' instead of empty context",
-        snippet: makeSnippet(m, 1984, 16),
-      },
-    });
-  }
-  // 5g. All-zero 5,293-byte input
-  addVector({
-    alg: "mldsa65",
-    id: "mldsa65-adv-all-zero",
-    name: "adversarial/mldsa65 all-zero 5,293-byte payload",
-    category: "encoding-adversarial",
-    source: "Degenerate input suite",
-    why: "Exact-length 5,293 bytes of 0x00; must cleanly return 0 without dividing by zero or accepting trivial keys.",
-    inputBytes: new Uint8Array(5293).fill(0x00),
-    expectedBool: false,
-    mutation: {
-      kind: "degenerate",
-      region: "pk_rho",
-      regionLabel: "All regions",
-      offset: 0,
-      detail: "5,293 bytes of 0x00",
-    },
-  });
-  // 5h. All-0xFF 5,293-byte input
-  addVector({
-    alg: "mldsa65",
-    id: "mldsa65-adv-all-ff",
-    name: "adversarial/mldsa65 all-0xFF 5,293-byte payload",
-    category: "encoding-adversarial",
-    source: "Degenerate input suite",
-    why: "Exact-length 5,293 bytes of 0xFF; triggers max field/hint values across every unpacked structure.",
-    inputBytes: new Uint8Array(5293).fill(0xff),
-    expectedBool: false,
-    mutation: {
-      kind: "degenerate",
-      region: "pk_rho",
-      regionLabel: "All regions",
-      offset: 0,
-      detail: "5,293 bytes of 0xFF",
-    },
-  });
-  // 5i. Wrong byte order (pk || sig || msg instead of BEP-736's pk || msg || sig)
-  addVector({
-    alg: "mldsa65",
-    id: "mldsa65-adv-wrong-order",
-    name: "adversarial/mldsa65 wrong layout (pk || sig || msg)",
-    category: "encoding-adversarial",
-    source: "BEP-736 §4.2 layout order check",
-    why: "Valid key, message, and signature concatenated as pk||sig||msg instead of BEP-736's pk||msg||sig; must reject.",
-    inputBytes: concatBytes(mlKeyA.publicKey, mlBaseSig, mlBaseMsg),
-    expectedBool: false,
-    mutation: {
-      kind: "layout-order",
-      region: "msg",
-      regionLabel: "Message / Signature swap",
-      offset: 1952,
-      detail: "Concatenated as pk || sig || msg instead of pk || msg || sig",
-    },
-  });
-  // 5j. Swapped keypair (Key A's valid signature verified under Key B's public key)
-  addVector({
-    alg: "mldsa65",
-    id: "mldsa65-adv-swapped-pubkey",
-    name: "adversarial/mldsa65 valid sig under wrong public key",
-    category: "encoding-adversarial",
-    source: "Key-binding check",
-    why: "Valid ML-DSA-65 signature from Key A paired with Key B's public key; must return 0.",
-    inputBytes: concatBytes(mlKeyB.publicKey, mlBaseMsg, mlBaseSig),
-    expectedBool: false,
-    mutation: {
-      kind: "swapped-key",
-      region: "pk_rho",
-      regionLabel: "PK (Key B instead of Key A)",
-      offset: 0,
-      detail: "Replaced Key A pubkey with Key B pubkey",
-    },
-  });
+  console.log("Generating SLH-DSA-SHA2-128s vectors (15 deterministic KATs + 1,085 invalid)...");
 
-  // =========================================================================
-  // 6. SLH-DSA-SHA2-128s (0x72) — Local deterministic KATs (8 valid cases)
-  // =========================================================================
-  const slhKeyA = slh_dsa_sha2_128s.keygen(deterministicSeed("slhdsa-key-A", 48));
-  const slhKeyB = slh_dsa_sha2_128s.keygen(deterministicSeed("slhdsa-key-B", 48));
-  const slhKeyC = slh_dsa_sha2_128s.keygen(deterministicSeed("slhdsa-key-C", 48));
-
-  const slhKatSpecs = [
-    {
-      suffix: "std-1",
-      label: "Key A standard SHA-256 digest",
-      key: slhKeyA,
-      msg: sha256("BEP-736 SLH-DSA-SHA2-128s conformance message #1"),
-      why: "Baseline deterministic FIPS 205 SLH-DSA-SHA2-128s valid signature over a 32-byte digest.",
-    },
-    {
-      suffix: "all-zero-msg",
-      label: "Key A all-zero 32-byte message",
-      key: slhKeyA,
-      msg: new Uint8Array(32).fill(0x00),
-      why: "Checks all-zero 32-byte message digest verification under stateless hash-based SLH-DSA.",
-    },
-    {
-      suffix: "all-ff-msg",
-      label: "Key A all-0xFF 32-byte message",
-      key: slhKeyA,
-      msg: new Uint8Array(32).fill(0xff),
-      why: "Checks all-0xFF 32-byte message digest verification.",
-    },
-    {
-      suffix: "sequential-msg",
-      label: "Key B sequential 0x00..0x1F message",
-      key: slhKeyB,
-      msg: Uint8Array.from({ length: 32 }, (_, i) => i),
-      why: "Second independent test-only keypair signing ascending byte sequence 0x00..0x1F.",
-    },
-    {
-      suffix: "alternating-msg",
-      label: "Key B alternating 0xAA/0x55 message",
-      key: slhKeyB,
-      msg: Uint8Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 0xaa : 0x55)),
-      why: "Exercises different FORS leaf indices and hypertree paths via alternating bit pattern.",
-    },
-    {
-      suffix: "erc4337-userop",
-      label: "Key C ERC-4337 style UserOp hash",
-      key: slhKeyC,
-      msg: sha256("eip4337:bsc:chain97:slhdsa:userop:nonce0"),
-      why: "Third independent keypair simulating an ERC-4337 smart account UserOp digest.",
-    },
-    {
-      suffix: "high-bit-msg",
-      label: "Key C high-bit-set 0x80..0x9F message",
-      key: slhKeyC,
-      msg: Uint8Array.from({ length: 32 }, (_, i) => 0x80 + i),
-      why: "Verifies high-bit message bytes across SHA-256 compressed ADRS / FORS index extraction.",
-    },
-    {
-      suffix: "single-bit-msg",
-      label: "Key A single-bit message (LSB=1)",
-      key: slhKeyA,
-      msg: (() => {
-        const b = new Uint8Array(32);
-        b[31] = 1;
-        return b;
-      })(),
-      why: "Checks 1-bit-different message from all-zero digest produces a distinct valid signature.",
-    },
+  // 2a. Local deterministic KATs (5 independent keypairs x 3 messages = 15 valid)
+  const slhKeys = Array.from({ length: 5 }, (_, i) =>
+    slh_dsa_sha2_128s.keygen(deterministicSeed(`slhdsa-kp-${i}`, 48))
+  );
+  const slhMsgs = [
+    { label: "standard-digest", bytes: sha256("BEP-736 SLH-DSA-SHA2-128s conformance digest #1") },
+    { label: "all-zero-msg", bytes: new Uint8Array(32) },
+    { label: "all-ff-msg", bytes: new Uint8Array(32).fill(0xff) },
+    { label: "alt-55aa-msg", bytes: Uint8Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 0x55 : 0xaa)) },
+    { label: "erc4337-userop", bytes: sha256("ERC-4337 SLH-DSA UserOpHash chainId=97 nonce=7") },
   ];
 
-  let slhBaseInput = null;
-  let slhBaseSig = null;
-  let slhBaseMsg = null;
-
-  for (const k of slhKatSpecs) {
-    const sig = slh_dsa_sha2_128s.sign(k.msg, k.key.secretKey);
-    const inputBytes = concatBytes(k.key.publicKey, k.msg, sig);
-    if (!slhBaseInput) {
-      slhBaseInput = inputBytes;
-      slhBaseSig = sig;
-      slhBaseMsg = k.msg;
+  const slhValidInputs = [];
+  for (let ki = 0; ki < slhKeys.length; ki++) {
+    for (let mi = 0; mi < 3; mi++) {
+      const m = slhMsgs[(ki + mi) % slhMsgs.length];
+      const sig = slh_dsa_sha2_128s.sign(m.bytes, slhKeys[ki].secretKey);
+      const input = concatBytes(slhKeys[ki].publicKey, m.bytes, sig);
+      slhValidInputs.push({ ki, mi, m, sig, input });
+      addVector({
+        alg: "slhdsa",
+        id: `slhdsa-kat-kp${ki}-m${mi}`,
+        name: `local kat kp${ki} ${m.label}`,
+        category: "local-kat-valid",
+        source: "Local deterministic KAT (test-only seed)",
+        why: `Valid Pure SLH-DSA-SHA2-128s signature (empty context) from deterministic test keypair #${ki} over ${m.label}`,
+        inputBytes: input,
+        expectedBool: true,
+        curated: ki < 2 || mi === 0,
+      });
     }
-    addVector({
-      alg: "slhdsa",
-      id: `slhdsa-kat-${k.suffix}`,
-      name: `local-kat/slhdsa-sha2-128s ${k.label}`,
-      category: "local-kat-valid",
-      source: "Local deterministic KAT (test-only seed, cross-checked Node 24 + @noble/post-quantum)",
-      why: k.why,
-      inputBytes,
-      expectedBool: true,
-    });
   }
 
-  // =========================================================================
-  // 7. SLH-DSA-SHA2-128s (0x72) — Length malformed cases
-  // =========================================================================
-  const slhLengthCases = [
-    {
-      suffix: "empty",
-      label: "empty input (0 bytes)",
-      bytes: new Uint8Array(0),
-      why: "BEP-736 §4.2/§4.3: empty calldata to 0x72 must return 32-byte 0 without reverting.",
-    },
-    {
-      suffix: "1byte",
-      label: "single byte input (1 byte)",
-      bytes: new Uint8Array([0x01]),
-      why: "Minimal non-empty malformed calldata to 0x72; must return 0.",
-    },
-    {
-      suffix: "pk-only",
-      label: "public key only (32 bytes)",
-      bytes: slhBaseInput.subarray(0, 32),
-      why: "Truncated right at 32-byte public key boundary.",
-    },
-    {
-      suffix: "pk-msg-only",
-      label: "public key + message only (64 bytes)",
-      bytes: slhBaseInput.subarray(0, 64),
-      why: "Truncated right at message boundary (missing 7,856-byte signature).",
-    },
-    {
-      suffix: "minus-1",
-      label: "truncated by 1 byte (7,919 bytes)",
-      bytes: slhBaseInput.subarray(0, 7919),
-      why: "Off-by-one short input: missing only the final byte of the hypertree auth path.",
-    },
-    {
-      suffix: "plus-1-zero",
-      label: "trailing 0x00 byte (7,921 bytes)",
-      bytes: concatBytes(slhBaseInput, new Uint8Array([0x00])),
-      why: "Off-by-one long input with trailing zero byte: BEP-736 requires exact 7,920 bytes.",
-    },
-    {
-      suffix: "plus-1-ff",
-      label: "trailing 0xFF byte (7,921 bytes)",
-      bytes: concatBytes(slhBaseInput, new Uint8Array([0xff])),
-      why: "Off-by-one long input with trailing 0xFF byte.",
-    },
-    {
-      suffix: "mldsa-len",
-      label: "ML-DSA length sent to 0x72 (5,293 bytes)",
-      bytes: mlBaseInput,
-      why: "Cross-precompile confusion: valid 5,293-byte ML-DSA-65 calldata sent to SLH-DSA address 0x72.",
-    },
-    {
-      suffix: "oversized-12k",
-      label: "oversized input (12,000 bytes)",
-      bytes: concatBytes(slhBaseInput, new Uint8Array(12000 - 7920)),
-      why: "Large oversized payload verifying fixed 30,000-gas rejection and clean 0 return.",
-    },
-  ];
+  const slhBase = slhValidInputs[0].input;
+  const slhBase2 = slhValidInputs[3].input;
+  baseInputs["slhdsa-base"] = bytesToHex(slhBase);
 
-  for (const lc of slhLengthCases) {
+  // 2b. SLH-DSA Length malformed edge cases (19)
+  const slhLengths = [
+    { label: "empty-0B", bytes: new Uint8Array(0) },
+    { label: "single-byte-1B", bytes: new Uint8Array([0x01]) },
+    { label: "two-bytes-2B", bytes: new Uint8Array([0x01, 0x02]) },
+    { label: "16B-pk-seed-only", bytes: slhBase.subarray(0, 16) },
+    { label: "31B-pk-minus-1", bytes: slhBase.subarray(0, 31) },
+    { label: "32B-pk-only", bytes: slhBase.subarray(0, 32) },
+    { label: "33B-pk-plus-1", bytes: slhBase.subarray(0, 33) },
+    { label: "63B-pk-msg-minus-1", bytes: slhBase.subarray(0, 63) },
+    { label: "64B-pk-msg-no-sig", bytes: slhBase.subarray(0, 64) },
+    { label: "65B-pk-msg-plus-1", bytes: slhBase.subarray(0, 65) },
+    { label: "80B-pk-msg-r-only", bytes: slhBase.subarray(0, 80) },
+    { label: "2992B-no-ht", bytes: slhBase.subarray(0, 2992) },
+    { label: "5293B-mldsa-size", bytes: mlBase },
+    { label: "7918B-minus-2", bytes: slhBase.subarray(0, 7918) },
+    { label: "7919B-minus-1", bytes: slhBase.subarray(0, 7919) },
+    { label: "7921B-plus-1-zero", bytes: concatBytes(slhBase, new Uint8Array([0x00])) },
+    { label: "7921B-plus-1-ff", bytes: concatBytes(slhBase, new Uint8Array([0xff])) },
+    { label: "7922B-plus-2", bytes: concatBytes(slhBase, new Uint8Array([0x00, 0x01])) },
+    { label: "12000B-oversized", bytes: concatBytes(slhBase, new Uint8Array(12000 - 7920).fill(0x22)) },
+  ];
+  for (const item of slhLengths) {
     addVector({
       alg: "slhdsa",
-      id: `slhdsa-len-${lc.suffix}`,
-      name: `length/slhdsa-sha2-128s ${lc.label}`,
+      id: `slhdsa-len-${item.label}`,
+      name: `length malformed ${item.label} (${item.bytes.length} B)`,
       category: "length-malformed",
-      source: "BEP-736 §4.2 strict length suite",
-      why: lc.why,
-      inputBytes: lc.bytes,
+      source: "BEP-736 §4.2 exact-length enforcement",
+      why: `BEP-736 requires exact 7,920-byte input; ${item.bytes.length} B must return 32-byte 0 without reverting`,
+      inputBytes: item.bytes,
       expectedBool: false,
-      mutation: {
-        kind: "length",
-        expectedLen: 7920,
-        actualLen: lc.bytes.length,
-        lengthDelta: lc.bytes.length - 7920,
-        region: "length",
-        offset: Math.min(lc.bytes.length, 7920),
-        detail: `Expected 7,920 B, got ${lc.bytes.length.toLocaleString()} B (delta ${lc.bytes.length - 7920 >= 0 ? "+" : ""}${lc.bytes.length - 7920} B)`,
-      },
+      curated: true,
     });
   }
 
-  // =========================================================================
-  // 8. SLH-DSA-SHA2-128s (0x72) — Single bit-flip mutations across all FIPS 205 sections
-  // =========================================================================
-  const slhBitflips = [
-    { suffix: "pk-seed-start", offset: 0, mask: 0x01, label: "PK.seed byte 0 bit 0" },
-    { suffix: "pk-seed-end", offset: 15, mask: 0x80, label: "PK.seed byte 15 bit 7" },
-    { suffix: "pk-root-start", offset: 16, mask: 0x01, label: "PK.root byte 16 bit 0" },
-    { suffix: "pk-root-end", offset: 31, mask: 0x80, label: "PK.root byte 31 bit 7" },
-    { suffix: "msg-start", offset: 32, mask: 0x01, label: "Message byte 0 bit 0" },
-    { suffix: "msg-mid", offset: 47, mask: 0x10, label: "Message byte 15 bit 4" },
-    { suffix: "msg-end", offset: 63, mask: 0x80, label: "Message byte 31 bit 7" },
-    { suffix: "sig-r-start", offset: 64, mask: 0x01, label: "Sig.R randomizer byte 0 bit 0" },
-    { suffix: "sig-fors-start", offset: 80, mask: 0x02, label: "Sig.FORS start byte 80 bit 1" },
-    { suffix: "sig-fors-mid", offset: 1500, mask: 0x20, label: "Sig.FORS auth path byte 1500 bit 5" },
-    { suffix: "sig-ht-start", offset: 3024, mask: 0x04, label: "Sig.HT WOTS+ start byte 3024 bit 2" },
-    { suffix: "sig-ht-end", offset: 7919, mask: 0x80, label: "Sig.HT final byte 7919 bit 7" },
-  ];
+  // 2c. SLH-DSA Structure-targeted mutations per component
+  // -- PK.seed, PK.root, Sig.R (9)
+  {
+    const headerCases = [
+      { id: "pk-seed-zero", fn: (b) => b.fill(0x00, 0, 16), off: 0, why: "Zeroed 16-byte PK.seed" },
+      { id: "pk-seed-ff", fn: (b) => b.fill(0xff, 0, 16), off: 0, why: "0xFF-filled 16-byte PK.seed" },
+      { id: "pk-seed-swapped", fn: (b) => b.set(slhBase2.subarray(0, 16), 0), off: 0, why: "PK.seed swapped from keypair #1" },
+      { id: "pk-root-zero", fn: (b) => b.fill(0x00, 16, 32), off: 16, why: "Zeroed 16-byte PK.root" },
+      { id: "pk-root-ff", fn: (b) => b.fill(0xff, 16, 32), off: 16, why: "0xFF-filled 16-byte PK.root" },
+      { id: "pk-root-swapped", fn: (b) => b.set(slhBase2.subarray(16, 32), 16), off: 16, why: "PK.root swapped from keypair #1" },
+      { id: "sig-r-zero", fn: (b) => b.fill(0x00, 64, 80), off: 64, why: "Zeroed 16-byte randomizer Sig.R" },
+      { id: "sig-r-ff", fn: (b) => b.fill(0xff, 64, 80), off: 64, why: "0xFF-filled 16-byte randomizer Sig.R" },
+      { id: "sig-r-inverted", fn: (b) => { for (let i = 64; i < 80; i++) b[i] ^= 0xff; }, off: 64, why: "Bitwise inverted 16-byte randomizer Sig.R" },
+    ];
+    for (const c of headerCases) {
+      const copy = new Uint8Array(slhBase);
+      c.fn(copy);
+      addVector({
+        alg: "slhdsa",
+        id: `slhdsa-struct-${c.id}`,
+        name: `structure ${c.id}`,
+        category: "structure-pk-r",
+        source: "FIPS 205 PK.seed / PK.root / R",
+        why: c.why,
+        inputBytes: copy,
+        expectedBool: false,
+        mutation: { type: "structure", offset: c.off, snippet: makeSnippet(copy, c.off) },
+      });
+    }
+  }
 
-  for (const bf of slhBitflips) {
-    const mutated = new Uint8Array(slhBaseInput);
-    const orig = mutated[bf.offset];
-    mutated[bf.offset] = orig ^ bf.mask;
-    const reg = findRegion("slhdsa", bf.offset);
+  // -- All 14 FORS trees (k=14): separate secret leaf + auth path mutation per tree (28 vectors)
+  for (let t = 0; t < 14; t++) {
+    const treeStart = 80 + t * 208;
+    // Secret leaf (16 B)
+    const skCopy = new Uint8Array(slhBase);
+    skCopy[treeStart + (t % 16)] ^= 0x81;
     addVector({
       alg: "slhdsa",
-      id: `slhdsa-flip-${bf.suffix}`,
-      name: `bitflip/slhdsa-sha2-128s ${bf.label}`,
-      category: "bitflip-mutation",
-      source: "Surgical single-bit mutation suite",
-      why: `Flips 1 bit (XOR 0x${bf.mask.toString(16).padStart(2, "0")}) at input offset ${bf.offset} inside ${reg.label}; must reject.`,
+      id: `slhdsa-fors-tree${t}-sk`,
+      name: `FORS tree ${t}/13 secret leaf corrupted`,
+      category: "structure-fors",
+      source: "FIPS 205 FORS tree secret leaf (k=14, n=16)",
+      why: `Mutates secret leaf value sk[${t}] at offset ${treeStart + (t % 16)} inside FORS tree ${t}`,
+      inputBytes: skCopy,
+      expectedBool: false,
+      curated: t % 3 === 0,
+      mutation: { type: "fors-sk", tree: t, offset: treeStart + (t % 16), snippet: makeSnippet(skCopy, treeStart + (t % 16)) },
+    });
+
+    // Auth path (12 levels x 16 B = 192 B)
+    const level = t % 12;
+    const authOff = treeStart + 16 + level * 16 + (t % 8);
+    const authCopy = new Uint8Array(slhBase);
+    authCopy[authOff] ^= 0x42;
+    addVector({
+      alg: "slhdsa",
+      id: `slhdsa-fors-tree${t}-auth-l${level}`,
+      name: `FORS tree ${t}/13 auth path level ${level}`,
+      category: "structure-fors",
+      source: "FIPS 205 FORS tree auth path (a=12)",
+      why: `Mutates authentication path node (level ${level}/11) at offset ${authOff} inside FORS tree ${t}`,
+      inputBytes: authCopy,
+      expectedBool: false,
+      curated: t % 3 === 0,
+      mutation: { type: "fors-auth", tree: t, level, offset: authOff, snippet: makeSnippet(authCopy, authOff) },
+    });
+  }
+
+  // -- All 7 Hypertree layers (d=7): separate WOTS+ sig + XMSS auth path mutation per layer (14 vectors)
+  for (let l = 0; l < 7; l++) {
+    const layerStart = 2992 + l * 704;
+    // WOTS+ signature (35 chains x 16 B = 560 B)
+    const chain = (l * 5) % 35;
+    const wotsOff = layerStart + chain * 16 + (l % 16);
+    const wotsCopy = new Uint8Array(slhBase);
+    wotsCopy[wotsOff] ^= 0x24;
+    addVector({
+      alg: "slhdsa",
+      id: `slhdsa-ht-layer${l}-wots-c${chain}`,
+      name: `HT layer ${l}/6 WOTS+ chain ${chain}`,
+      category: "structure-ht",
+      source: "FIPS 205 Hypertree WOTS+ (d=7, len=35)",
+      why: `Mutates WOTS+ chain ${chain}/34 at offset ${wotsOff} in hypertree layer ${l}`,
+      inputBytes: wotsCopy,
+      expectedBool: false,
+      curated: true,
+      mutation: { type: "ht-wots", layer: l, chain, offset: wotsOff, snippet: makeSnippet(wotsCopy, wotsOff) },
+    });
+
+    // XMSS auth path (9 levels x 16 B = 144 B)
+    const xmssLevel = l % 9;
+    const xmssOff = layerStart + 560 + xmssLevel * 16 + (l % 8);
+    const xmssCopy = new Uint8Array(slhBase);
+    xmssCopy[xmssOff] ^= 0x18;
+    addVector({
+      alg: "slhdsa",
+      id: `slhdsa-ht-layer${l}-xmss-l${xmssLevel}`,
+      name: `HT layer ${l}/6 XMSS auth level ${xmssLevel}`,
+      category: "structure-ht",
+      source: "FIPS 205 Hypertree XMSS auth (h'=9)",
+      why: `Mutates XMSS auth path level ${xmssLevel}/8 at offset ${xmssOff} in hypertree layer ${l}`,
+      inputBytes: xmssCopy,
+      expectedBool: false,
+      curated: true,
+      mutation: { type: "ht-xmss", layer: l, level: xmssLevel, offset: xmssOff, snippet: makeSnippet(xmssCopy, xmssOff) },
+    });
+  }
+
+  // -- SLH-DSA Adversarial & structural swap cases (15)
+  {
+    const slhNonEmptyCtxSig = slh_dsa_sha2_128s.sign(slhMsgs[0].bytes, slhKeys[0].secretKey, {
+      context: new TextEncoder().encode("BEP-736"),
+    });
+    const slhAdv = [
+      { id: "zero-fors", bytes: (() => { const c = new Uint8Array(slhBase); c.fill(0, 80, 2992); return c; })(), off: 80, why: "Zeroed entire 2,912-byte SIG_FORS" },
+      { id: "ff-fors", bytes: (() => { const c = new Uint8Array(slhBase); c.fill(0xff, 80, 2992); return c; })(), off: 80, why: "0xFF-filled entire 2,912-byte SIG_FORS" },
+      { id: "zero-ht", bytes: (() => { const c = new Uint8Array(slhBase); c.fill(0, 2992, 7920); return c; })(), off: 2992, why: "Zeroed entire 4,928-byte SIG_HT" },
+      { id: "ff-ht", bytes: (() => { const c = new Uint8Array(slhBase); c.fill(0xff, 2992, 7920); return c; })(), off: 2992, why: "0xFF-filled entire 4,928-byte SIG_HT" },
+      { id: "swapped-fors", bytes: (() => { const c = new Uint8Array(slhBase); c.set(slhBase2.subarray(80, 2992), 80); return c; })(), off: 80, why: "SIG_FORS grafted from a different valid signature" },
+      { id: "swapped-ht", bytes: (() => { const c = new Uint8Array(slhBase); c.set(slhBase2.subarray(2992, 7920), 2992); return c; })(), off: 2992, why: "SIG_HT grafted from a different valid signature" },
+      { id: "swapped-fors-tree0-tree1", bytes: (() => { const c = new Uint8Array(slhBase); const t0 = slhBase.subarray(80, 288); const t1 = slhBase.subarray(288, 496); c.set(t1, 80); c.set(t0, 288); return c; })(), off: 80, why: "Swapped FORS tree 0 and FORS tree 1 (208 B each)" },
+      { id: "swapped-ht-layer0-layer1", bytes: (() => { const c = new Uint8Array(slhBase); const l0 = slhBase.subarray(2992, 3696); const l1 = slhBase.subarray(3696, 4400); c.set(l1, 2992); c.set(l0, 3696); return c; })(), off: 2992, why: "Swapped Hypertree layer 0 and layer 1 (704 B each)" },
+      { id: "non-empty-context", bytes: concatBytes(slhKeys[0].publicKey, slhMsgs[0].bytes, slhNonEmptyCtxSig), off: 32, why: "Valid SLH-DSA signature with context='BEP-736'; precompile enforces empty context" },
+      { id: "wrong-layout-pk-sig-msg", bytes: concatBytes(slhBase.subarray(0, 32), slhBase.subarray(64), slhBase.subarray(32, 64)), off: 32, why: "Wrong byte order pk||sig||msg instead of BEP-736 pk||msg||sig" },
+      { id: "swapped-pk", bytes: concatBytes(slhKeys[1].publicKey, slhBase.subarray(32)), off: 0, why: "Valid signature paired with a different SLH-DSA public key" },
+      { id: "cross-alg-mldsa-rho-pk", bytes: concatBytes(mlBase.subarray(0, 32), slhBase.subarray(32)), off: 0, why: "ML-DSA-65 32-byte PK.rho substituted as SLH-DSA public key" },
+      { id: "all-zero-7920B", bytes: new Uint8Array(7920), off: 0, why: "All-zero 7,920-byte payload" },
+      { id: "all-ff-7920B", bytes: new Uint8Array(7920).fill(0xff), off: 0, why: "All-0xFF 7,920-byte payload" },
+      { id: "dup-r-into-pk-seed", bytes: (() => { const c = new Uint8Array(slhBase); c.set(slhBase.subarray(64, 80), 0); return c; })(), off: 0, why: "Copied Sig.R over PK.seed" },
+    ];
+    for (const a of slhAdv) {
+      addVector({
+        alg: "slhdsa",
+        id: `slhdsa-adv-${a.id}`,
+        name: `adversarial ${a.id}`,
+        category: "adversarial",
+        source: "BEP-736 §4.2 / FIPS 205 adversarial",
+        why: a.why,
+        inputBytes: a.bytes,
+        expectedBool: false,
+        mutation: { type: "adversarial", offset: a.off, snippet: makeSnippet(a.bytes, a.off) },
+      });
+    }
+  }
+
+  // 2d. SLH-DSA-SHA2-128s Systematic single-bit-flip sweep (1,000 positions across 7,920 B layout)
+  const slhSweepPositions = buildEvenSweepPositions(PRECOMPILES.slhdsa, 1000);
+  for (let i = 0; i < slhSweepPositions.length; i++) {
+    const offset = slhSweepPositions[i];
+    const bit = i % 8;
+    const mask = 1 << bit;
+    const mutated = new Uint8Array(slhBase);
+    mutated[offset] ^= mask;
+    const reg = findRegion("slhdsa", offset);
+    addVector({
+      alg: "slhdsa",
+      id: `slhdsa-flip-b${offset}-bit${bit}`,
+      name: `bitflip ${reg?.short || "byte"}@${offset} bit ${bit}`,
+      category: "bitflip-sweep",
+      source: "Systematic single-bit-flip sweep (1,000 positions)",
+      why: `Flips bit ${bit} (XOR 0x${mask.toString(16).padStart(2, "0")}) at byte ${offset} in ${reg?.label || "payload"}`,
       inputBytes: mutated,
       expectedBool: false,
+      curated: i % 50 === 0, // 20 curated representative bit-flips
+      includeInBsc: BSC_FULL || i % 5 === 0, // 200 bit-flips in default BSC JSON (1,000 with --bsc-full)
+      delta: { baseId: "slhdsa-base", patches: [[offset, mask]] },
       mutation: {
-        kind: "bitflip",
-        region: reg.key,
-        regionLabel: reg.label,
-        offset: bf.offset,
-        originalByte: orig,
-        mutatedByte: mutated[bf.offset],
-        xorMask: bf.mask,
-        detail: `Offset ${bf.offset} (${reg.label}): 0x${orig.toString(16).padStart(2, "0")} -> 0x${mutated[bf.offset].toString(16).padStart(2, "0")} (XOR 0x${bf.mask.toString(16).padStart(2, "0")})`,
-        snippet: makeSnippet(mutated, bf.offset, 16),
+        type: "bitflip",
+        offset,
+        bit,
+        xorMask: mask,
+        origByte: slhBase[offset],
+        mutByte: mutated[offset],
       },
     });
   }
 
-  // =========================================================================
-  // 9. SLH-DSA-SHA2-128s (0x72) — Adversarial & cross-algorithm cases
-  // =========================================================================
-  // 9a. Non-empty context signature
-  {
-    const ctxSig = slh_dsa_sha2_128s.sign(slhBaseMsg, slhKeyA.secretKey, {
-      context: new TextEncoder().encode("BEP-736-ctx"),
-    });
-    const m = concatBytes(slhKeyA.publicKey, slhBaseMsg, ctxSig);
-    addVector({
-      alg: "slhdsa",
-      id: "slhdsa-adv-nonempty-ctx",
-      name: "adversarial/slhdsa-sha2-128s valid signature with non-empty context",
-      category: "encoding-adversarial",
-      source: "BEP-736 §4.2 empty-context domain separation",
-      why: "Valid FIPS 205 signature signed with context='BEP-736-ctx'; BEP-736 requires empty context so 0x72 must return 0.",
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "domain-separation",
-        region: "sig_r",
-        regionLabel: "Sig.R (16B)",
-        offset: 64,
-        detail: "Signed with non-empty context 'BEP-736-ctx' instead of empty context",
-        snippet: makeSnippet(m, 64, 16),
-      },
-    });
+  // Summary stats
+  const byAlg = { mldsa65: 0, slhdsa: 0 };
+  const byCat = {};
+  let validCount = 0;
+  let invalidCount = 0;
+  let curatedCount = 0;
+  for (const v of vectors) {
+    byAlg[v.alg]++;
+    const ck = `${v.alg}:${v.category}`;
+    byCat[ck] = (byCat[ck] || 0) + 1;
+    if (v.expectedBool) validCount++;
+    else invalidCount++;
+    if (v.curated) curatedCount++;
   }
-  // 9b. All-zero 7,920-byte payload
-  addVector({
-    alg: "slhdsa",
-    id: "slhdsa-adv-all-zero",
-    name: "adversarial/slhdsa-sha2-128s all-zero 7,920-byte payload",
-    category: "encoding-adversarial",
-    source: "Degenerate input suite",
-    why: "Exact-length 7,920 bytes of 0x00; must compute root and cleanly reject with 0.",
-    inputBytes: new Uint8Array(7920).fill(0x00),
-    expectedBool: false,
-    mutation: {
-      kind: "degenerate",
-      region: "pk_seed",
-      regionLabel: "All regions",
-      offset: 0,
-      detail: "7,920 bytes of 0x00",
-    },
-  });
-  // 9c. All-0xFF 7,920-byte payload
-  addVector({
-    alg: "slhdsa",
-    id: "slhdsa-adv-all-ff",
-    name: "adversarial/slhdsa-sha2-128s all-0xFF 7,920-byte payload",
-    category: "encoding-adversarial",
-    source: "Degenerate input suite",
-    why: "Exact-length 7,920 bytes of 0xFF; must cleanly reject with 0.",
-    inputBytes: new Uint8Array(7920).fill(0xff),
-    expectedBool: false,
-    mutation: {
-      kind: "degenerate",
-      region: "pk_seed",
-      regionLabel: "All regions",
-      offset: 0,
-      detail: "7,920 bytes of 0xFF",
-    },
-  });
-  // 9d. Wrong layout order (pk || sig || msg)
-  addVector({
-    alg: "slhdsa",
-    id: "slhdsa-adv-wrong-order",
-    name: "adversarial/slhdsa-sha2-128s wrong layout (pk || sig || msg)",
-    category: "encoding-adversarial",
-    source: "BEP-736 §4.2 layout order check",
-    why: "Valid key, message, and signature concatenated as pk||sig||msg instead of BEP-736's pk||msg||sig.",
-    inputBytes: concatBytes(slhKeyA.publicKey, slhBaseSig, slhBaseMsg),
-    expectedBool: false,
-    mutation: {
-      kind: "layout-order",
-      region: "msg",
-      regionLabel: "Message / Signature swap",
-      offset: 32,
-      detail: "Concatenated as pk || sig || msg instead of pk || msg || sig",
-    },
-  });
-  // 9e. Swapped keypair
-  addVector({
-    alg: "slhdsa",
-    id: "slhdsa-adv-swapped-pubkey",
-    name: "adversarial/slhdsa-sha2-128s valid sig under wrong public key",
-    category: "encoding-adversarial",
-    source: "Key-binding check",
-    why: "Valid SLH-DSA signature from Key A paired with Key B's 32-byte public key; must return 0.",
-    inputBytes: concatBytes(slhKeyB.publicKey, slhBaseMsg, slhBaseSig),
-    expectedBool: false,
-    mutation: {
-      kind: "swapped-key",
-      region: "pk_seed",
-      regionLabel: "PK (Key B instead of Key A)",
-      offset: 0,
-      detail: "Replaced Key A pubkey with Key B pubkey",
-    },
-  });
-  // 9f. Cross-algorithm pubkey confusion (first 32 bytes of ML-DSA-65 pubkey)
-  addVector({
-    alg: "slhdsa",
-    id: "slhdsa-adv-cross-alg-pk",
-    name: "adversarial/slhdsa-sha2-128s ML-DSA-65 rho seed used as SLH-DSA pubkey",
-    category: "encoding-adversarial",
-    source: "Cross-algorithm confusion check",
-    why: "Passes first 32 bytes of an ML-DSA-65 public key as the 32-byte SLH-DSA public key; must return 0.",
-    inputBytes: concatBytes(mlKeyA.publicKey.subarray(0, 32), slhBaseMsg, slhBaseSig),
-    expectedBool: false,
-    mutation: {
-      kind: "cross-algorithm",
-      region: "pk_seed",
-      regionLabel: "PK (ML-DSA-65 rho seed)",
-      offset: 0,
-      detail: "Substituted ML-DSA-65 32-byte rho seed as SLH-DSA public key",
-    },
-  });
-  // 9g. Zeroed FORS section
-  {
-    const m = new Uint8Array(slhBaseInput);
-    m.fill(0, 80, 3024);
-    addVector({
-      alg: "slhdsa",
-      id: "slhdsa-adv-zero-fors",
-      name: "adversarial/slhdsa-sha2-128s zeroed FORS section",
-      category: "encoding-adversarial",
-      source: "FIPS 205 FORS integrity suite",
-      why: "Zeros all 2,944 bytes of SIG_FORS while keeping valid R, PK, message, and Hypertree.",
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "encoding",
-        region: "sig_fors",
-        regionLabel: "Sig.FORS (2944B)",
-        offset: 80,
-        originalByte: slhBaseInput[80],
-        mutatedByte: 0,
-        detail: "Zeroed bytes [80..3023] (entire SIG_FORS)",
-        snippet: makeSnippet(m, 80, 16),
-      },
-    });
-  }
-  // 9h. Zeroed Hypertree section
-  {
-    const m = new Uint8Array(slhBaseInput);
-    m.fill(0, 3024, 7920);
-    addVector({
-      alg: "slhdsa",
-      id: "slhdsa-adv-zero-ht",
-      name: "adversarial/slhdsa-sha2-128s zeroed Hypertree section",
-      category: "encoding-adversarial",
-      source: "FIPS 205 Hypertree integrity suite",
-      why: "Zeros all 4,896 bytes of SIG_HT while keeping valid R, PK, message, and FORS.",
-      inputBytes: m,
-      expectedBool: false,
-      mutation: {
-        kind: "encoding",
-        region: "sig_ht",
-        regionLabel: "Sig.HT (4896B)",
-        offset: 3024,
-        originalByte: slhBaseInput[3024],
-        mutatedByte: 0,
-        detail: "Zeroed bytes [3024..7919] (entire SIG_HT)",
-        snippet: makeSnippet(m, 3024, 16),
-      },
-    });
-  }
-
-  // Write BSC-native precompile JSON files (exact schema of core/vm/testdata/precompiles/p256Verify.json)
-  const mlBsc = vectors
-    .filter((v) => v.alg === "mldsa65")
-    .map((v) => ({
-      Input: v.input,
-      Expected: v.expected,
-      Gas: v.gas,
-      Name: v.name,
-      NoBenchmark: !v.expectedBool,
-    }));
-
-  const slhBsc = vectors
-    .filter((v) => v.alg === "slhdsa")
-    .map((v) => ({
-      Input: v.input,
-      Expected: v.expected,
-      Gas: v.gas,
-      Name: v.name,
-      NoBenchmark: !v.expectedBool,
-    }));
-
-  fs.writeFileSync(path.join(VECTORS_DIR, "mldsa65Verify.json"), JSON.stringify(mlBsc, null, 2) + "\n");
-  fs.writeFileSync(path.join(VECTORS_DIR, "slhdsaSha2128sVerify.json"), JSON.stringify(slhBsc, null, 2) + "\n");
 
   const corpus = {
-    schemaVersion: 1,
-    spec: "BEP-736",
+    schemaVersion: 2,
     generatedAt: new Date().toISOString(),
-    verifiers: [
-      { id: "nodeCrypto", name: `Node.js ${process.version} node:crypto (OpenSSL)` },
-      { id: "noblePostQuantum", name: "@noble/post-quantum (pure JS)" },
+    spec: "BEP-736",
+    oracles: [
+      { id: "node:crypto", runtime: `Node.js ${process.version} (OpenSSL FIPS 204/205)` },
+      { id: "@noble/post-quantum", runtime: "@noble/post-quantum (pure JS FIPS 204/205)" },
     ],
-    disagreements,
-    summary: {
+    oracleDisagreements: disagreements,
+    counts: {
       total: vectors.length,
-      mldsa65: mlBsc.length,
-      slhdsa: slhBsc.length,
-      valid: vectors.filter((v) => v.expectedBool).length,
-      invalid: vectors.filter((v) => !v.expectedBool).length,
+      curated: curatedCount,
+      valid: validCount,
+      invalid: invalidCount,
+      byAlgorithm: byAlg,
+      byCategory: byCat,
+      bscJson: {
+        mldsa65: (BSC_FULL ? fullBsc : curatedBsc).mldsa65.length,
+        slhdsa: (BSC_FULL ? fullBsc : curatedBsc).slhdsa.length,
+        mode: BSC_FULL ? "full" : "curated-plus-strided-sweep",
+      },
     },
+    baseInputs,
     vectors,
   };
 
-  const corpusStr = JSON.stringify(corpus);
-  fs.writeFileSync(path.join(VECTORS_DIR, "corpus.json"), JSON.stringify(corpus, null, 2) + "\n");
-  fs.writeFileSync(path.join(WEB_DATA_DIR, "corpus.json"), corpusStr);
+  const corpusJson = JSON.stringify(corpus);
+  fs.writeFileSync(path.join(VECTORS_DIR, "corpus.json"), corpusJson);
+  fs.writeFileSync(path.join(WEB_DATA_DIR, "corpus.json"), corpusJson);
 
-  console.log("Generated vector corpus:", corpus.summary, "disagreements:", disagreements);
-  const byCat = {};
-  for (const v of vectors) {
-    const k = `${v.alg}:${v.category}`;
-    byCat[k] = (byCat[k] || 0) + 1;
-  }
+  const bscMl = BSC_FULL ? fullBsc.mldsa65 : curatedBsc.mldsa65;
+  const bscSlh = BSC_FULL ? fullBsc.slhdsa : curatedBsc.slhdsa;
+  fs.writeFileSync(path.join(VECTORS_DIR, "mldsa65Verify.json"), JSON.stringify(bscMl));
+  fs.writeFileSync(path.join(VECTORS_DIR, "slhdsaSha2128sVerify.json"), JSON.stringify(bscSlh));
+
+  const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+  console.log(`\nGenerated ${vectors.length} vectors in ${elapsed}s (0 oracle disagreements: ${disagreements === 0})`);
+  console.log("By algorithm:", byAlg);
+  console.log("Valid / Invalid / Curated:", { validCount, invalidCount, curatedCount });
   console.log("By category:", byCat);
+  console.log("BSC JSON counts:", { mldsa65: bscMl.length, slhdsa: bscSlh.length });
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
