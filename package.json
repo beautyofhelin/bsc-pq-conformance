@@ -1,0 +1,34 @@
+{
+  "name": "bsc-pq-conformance",
+  "version": "1.0.0",
+  "description": "BEP-736 post-quantum signature verification precompile conformance suite, CLI runner, and browser lab for BNB Smart Chain (ML-DSA-65 and SLH-DSA-SHA2-128s).",
+  "type": "module",
+  "bin": {
+    "bsc-pq-conformance": "./src/cli.mjs"
+  },
+  "scripts": {
+    "generate:vectors": "node src/generate-vectors.mjs",
+    "run:chapel": "node src/cli.mjs --network chapel --out reports",
+    "build:web": "node src/build-web.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "bnb-chain",
+    "bsc",
+    "bep-736",
+    "post-quantum",
+    "ml-dsa-65",
+    "slh-dsa",
+    "fips-204",
+    "fips-205",
+    "precompile",
+    "conformance"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@noble/post-quantum": "^0.5.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

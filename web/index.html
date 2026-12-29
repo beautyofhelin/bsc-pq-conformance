@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BSC Post-Quantum Conformance Lab — BEP-736</title>
+  <meta name="description" content="Live browser conformance suite, differential RPC tester, and byte-level forensic inspector for BNB Smart Chain BEP-736 post-quantum signature verification precompiles (0x71 ML-DSA-65 and 0x72 SLH-DSA-SHA2-128s)." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpolygon points='12,2 21,7 21,17 12,22 3,17 3,7' fill='%230b0e14' stroke='%23f0b90b' stroke-width='2'/%3E%3Cpolygon points='12,7 16.5,9.6 16.5,14.4 12,17 7.5,14.4 7.5,9.6' fill='%23f0b90b'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" stroke="#f0b90b" stroke-width="1.8" fill="rgba(240,185,11,0.10)"/>
+            <polygon points="12,7 16.5,9.6 16.5,14.4 12,17 7.5,14.4 7.5,9.6" fill="#f0b90b"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <strong>BSC PQ Conformance Lab</strong>
+          <span class="brand-sub">BEP-736 · Hooke Precompiles</span>
+        </span>
+      </a>
+
+      <nav class="topnav" aria-label="Primary">
+        <a href="#matrix">Matrix</a>
+        <a href="#inspector">Byte Inspector</a>
+        <a href="#byos">Bring Your Own</a>
+        <a href="#spec">Gas &amp; Spec</a>
+      </nav>
+
+      <div class="status-pills">
+        <span class="pill pill-live" id="chapelPill"><span class="dot"></span>Chapel 0x71/0x72 Active</span>
+        <span class="pill pill-muted" id="mainnetPill">Mainnet: Not Activated</span>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="eyebrow">BNB Smart Chain · FIPS 204 &amp; FIPS 205 · Public Conformance Suite</div>
+          <h1>Post-Quantum Precompile Conformance for <span class="gold">BNB Smart Chain</span></h1>
+          <p class="lead">
+            BEP-736 adds two native signature verifiers in the Hooke upgrade—<strong>ML-DSA-65</strong> at <code>0x71</code> and
+            <strong>SLH-DSA-SHA2-128s</strong> at <code>0x72</code>—live on Chapel testnet since December 21, 2026.
+            Stream <strong>126 dual-verified test vectors</strong> directly from your browser to Chapel, compare two RPC endpoints differentially,
+            or inspect exact byte- and bit-level mutations.
+          </p>
+          <blockquote class="spec-quote">
+            “Clients must agree on verification results, including malformed inputs. Architecture-specific optimizations must preserve the FIPS verification rules.”
+            <cite>— BEP-736 §7, Security Considerations</cite>
+          </blockquote>
+
+          <div class="run-controls" aria-label="Live suite controls">
+            <div class="control-row">
+              <button class="btn btn-primary" id="runLiveBtn" type="button">
+                <span class="btn-icon" aria-hidden="true">▶</span>
+                <span id="runLiveLabel">Run 126 Vectors Live on Chapel</span>
+              </button>
+              <button class="btn btn-danger" id="stopLiveBtn" type="button" hidden>Stop Run</button>
+              <button class="btn btn-ghost" id="exportJsonBtn" type="button">Export JSON</button>
+              <button class="btn btn-ghost" id="exportMdBtn" type="button">Export MD</button>
+            </div>
+
+            <div class="control-row control-row-inputs">
+              <label class="field-inline">
+                <span>Primary RPC Endpoint</span>
+                <select id="rpcSelect">
+                  <option value="https://data-seed-prebsc-1-s1.bnbchain.org:8545">Chapel Seed 1 (bnbchain.org)</option>
+                  <option value="https://data-seed-prebsc-2-s1.bnbchain.org:8545">Chapel Seed 2 (bnbchain.org)</option>
+                  <option value="https://bsc-testnet-rpc.publicnode.com">Chapel PublicNode</option>
+                  <option value="custom">Custom RPC URL…</option>
+                </select>
+              </label>
+              <label class="field-inline" id="customRpcWrap" hidden>
+                <span>Custom Primary URL</span>
+                <input id="customRpcInput" type="url" placeholder="https://..." />
+              </label>
+              <label class="field-inline">
+                <span>Differential Compare (Optional 2nd RPC)</span>
+                <select id="rpcCompareSelect">
+                  <option value="none">Off (single RPC)</option>
+                  <option value="https://bsc-testnet-rpc.publicnode.com">vs. Chapel PublicNode</option>
+                  <option value="https://data-seed-prebsc-2-s1.bnbchain.org:8545">vs. Chapel Seed 2</option>
+                  <option value="custom">vs. Custom 2nd RPC…</option>
+                </select>
+              </label>
+              <label class="field-inline" id="customCompareWrap" hidden>
+                <span>Custom 2nd RPC URL</span>
+                <input id="customCompareInput" type="url" placeholder="http://127.0.0.1:8545" />
+              </label>
+              <label class="field-inline field-narrow">
+                <span>Scope</span>
+                <select id="algScopeSelect">
+                  <option value="all">All (126)</option>
+                  <option value="mldsa65">0x71 ML-DSA-65 (89)</option>
+                  <option value="slhdsa">0x72 SLH-DSA (37)</option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <aside class="telemetry-card" aria-label="Verification summary">
+          <div class="card-head">
+            <span class="card-kicker" id="runModeBadge">COMMITTED CHAPEL BASELINE</span>
+            <span class="mono-dim" id="runDateLabel">Loading…</span>
+          </div>
+
+          <div class="big-score">
+            <div class="score-num" id="scoreNum">—</div>
+            <div class="score-meta">
+              <div class="score-title" id="scoreTitle">Loading baseline…</div>
+              <div class="score-sub" id="scoreSub">Block #— · chainId —</div>
+            </div>
+          </div>
+
+          <div class="progress-track" aria-label="Suite progress">
+            <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi">
+              <span class="kpi-label">0x71 ML-DSA-65</span>
+              <span class="kpi-val" id="kpiMl">—</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">0x72 SLH-DSA</span>
+              <span class="kpi-val" id="kpiSlh">—</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Latency p50 / p95</span>
+              <span class="kpi-val" id="kpiLatency">—</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Disagreements</span>
+              <span class="kpi-val" id="kpiDisagree">0</span>
+            </div>
+          </div>
+
+          <div class="verifiers-box">
+            <div class="verifiers-title">4-Way Cross-Verification</div>
+            <ul class="verifier-list">
+              <li><span class="v-dot ok"></span>Node.js 24 OpenSSL (FIPS 204 / 205)</li>
+              <li><span class="v-dot ok"></span>@noble/post-quantum (pure JS)</li>
+              <li><span class="v-dot ok"></span>Live BSC Chapel Testnet (chainId 97)</li>
+              <li><span class="v-dot ok"></span>bnb-chain/bsc Go ref (commit <code>51bc0a1</code>)</li>
+            </ul>
+          </div>
+
+          <div class="mainnet-box" id="mainnetBox">
+            <div class="mainnet-title">BSC Mainnet Activation Probe</div>
+            <p class="mainnet-text" id="mainnetText">Loading mainnet probe…</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- LIVE CONFORMANCE MATRIX + BYTE INSPECTOR -->
+    <section class="section" id="matrix">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">Interactive Test Corpus</div>
+            <h2>Live Conformance Matrix</h2>
+          </div>
+          <div class="legend" aria-label="Tile legend">
+            <span><i class="swatch sw-pass"></i>Pass</span>
+            <span><i class="swatch sw-fail"></i>Fail</span>
+            <span><i class="swatch sw-running"></i>In-flight</span>
+            <span><i class="swatch sw-idle"></i>Pending</span>
+            <span><i class="swatch sw-valid-mark"></i>Expects 1</span>
+          </div>
+        </div>
+
+        <!-- Per-Vector Latency Telemetry Strip -->
+        <div class="panel latency-strip" aria-label="Per-vector RPC latency chart">
+          <div class="latency-head">
+            <div>
+              <strong>Per-Vector RPC Latency Profile</strong>
+              <span class="mono-dim" id="latencyStripSub">Click any bar to inspect that vector · Gold = 0x71 ML-DSA-65, Cyan = 0x72 SLH-DSA</span>
+            </div>
+            <span class="mono-dim" id="diffSummaryBadge">Single-RPC mode</span>
+          </div>
+          <div class="latency-bars" id="latencyBars"></div>
+        </div>
+
+        <div class="filter-bar">
+          <div class="cat-pills" id="catPills" role="tablist" aria-label="Filter by category">
+            <button class="cat-pill active" data-cat="all" type="button">All Categories</button>
+            <button class="cat-pill" data-cat="wycheproof-valid" type="button">Wycheproof Valid</button>
+            <button class="cat-pill" data-cat="wycheproof-invalid" type="button">Wycheproof Invalid</button>
+            <button class="cat-pill" data-cat="local-kat-valid" type="button">Local KATs</button>
+            <button class="cat-pill" data-cat="length-malformed" type="button">Length Malformed</button>
+            <button class="cat-pill" data-cat="bitflip-mutation" type="button">Bit-Flips</button>
+            <button class="cat-pill" data-cat="encoding-adversarial" type="button">Adversarial</button>
+          </div>
+          <label class="search-wrap">
+            <span class="sr-only">Filter vectors</span>
+            <input id="searchInput" type="search" placeholder="Search vector ID, flag, or byte offset…" />
+          </label>
+        </div>
+
+        <div class="matrix-layout">
+          <div class="matrix-panels">
+            <div class="panel matrix-panel">
+              <div class="panel-head">
+                <div>
+                  <h3><code>0x71</code> MLDSA65VERIFY</h3>
+                  <p class="panel-sub">FIPS 204 · 5,293 B input (1,952 pk + 32 msg + 3,309 sig) · 9,000 fixed gas</p>
+                </div>
+                <span class="panel-stat" id="mlPanelStat">—</span>
+              </div>
+              <div class="matrix-groups" id="mlMatrix"></div>
+            </div>
+
+            <div class="panel matrix-panel">
+              <div class="panel-head">
+                <div>
+                  <h3><code>0x72</code> SLHDSASHA2128SVERIFY</h3>
+                  <p class="panel-sub">FIPS 205 · 7,920 B input (32 pk + 32 msg + 7,856 sig) · 30,000 fixed gas</p>
+                </div>
+                <span class="panel-stat" id="slhPanelStat">—</span>
+              </div>
+              <div class="matrix-groups" id="slhMatrix"></div>
+            </div>
+          </div>
+
+          <!-- BYTE-LEVEL FORENSIC INSPECTOR -->
+          <aside class="panel inspector-panel" id="inspector" aria-label="Byte-level vector inspector">
+            <div class="panel-head">
+              <div>
+                <div class="eyebrow">Forensic Inspector · ← / → to step</div>
+                <h3 id="inspId">Select any vector tile</h3>
+              </div>
+              <div class="insp-head-right">
+                <button class="btn-tiny" id="prevVecBtn" type="button" title="Previous vector">←</button>
+                <button class="btn-tiny" id="nextVecBtn" type="button" title="Next vector">→</button>
+                <span class="verdict-badge" id="inspBadge">—</span>
+              </div>
+            </div>
+
+            <p class="insp-name" id="inspName"></p>
+            <p class="insp-why" id="inspWhy"></p>
+
+            <!-- 4-Way Verifier Agreement Strip -->
+            <div class="verifier-strip" id="inspVerifiers"></div>
+
+            <div class="insp-meta-grid">
+              <div><span>Precompile</span><strong id="inspPrecompile">—</strong></div>
+              <div><span>Category</span><strong id="inspCategory">—</strong></div>
+              <div><span>Input Length</span><strong id="inspLen">—</strong></div>
+              <div><span>Latency</span><strong id="inspLatency">—</strong></div>
+              <div><span>Expected</span><strong id="inspExpected">—</strong></div>
+              <div><span>Actual Return</span><strong id="inspActual">—</strong></div>
+            </div>
+
+            <div class="insp-block">
+              <div class="insp-block-head">
+                <span>BEP-736 Structural Byte Map</span>
+                <span class="mono-dim" id="inspMapNote">—</span>
+              </div>
+              <div class="byte-map" id="byteMap"></div>
+              <div class="byte-map-labels" id="byteMapLabels"></div>
+            </div>
+
+            <div class="insp-block" id="mutationBlock">
+              <div class="insp-block-head">
+                <span>Byte &amp; Section Inspector</span>
+                <span class="mono-dim" id="inspMutSummary">—</span>
+              </div>
+              <div class="cmd-tabs" id="hexTabs">
+                <button class="cmd-tab active" data-hextab="diff" type="button">Mutation Diff</button>
+                <button class="cmd-tab" data-hextab="pk" type="button">Public Key</button>
+                <button class="cmd-tab" data-hextab="msg" type="button">Message (32B)</button>
+                <button class="cmd-tab" data-hextab="sig" type="button">Signature</button>
+              </div>
+              <div id="bitDiffBox"></div>
+              <div class="hex-window" id="hexWindow"></div>
+            </div>
+
+            <div class="insp-block">
+              <div class="insp-block-head">
+                <span>Reproduce Against Chapel</span>
+                <button class="btn-tiny" id="rerunSingleBtn" type="button">Re-run This Vector Live</button>
+              </div>
+              <div class="cmd-tabs">
+                <button class="cmd-tab active" data-cmd="curl" type="button">curl</button>
+                <button class="cmd-tab" data-cmd="cast" type="button">Foundry cast</button>
+                <button class="btn-tiny copy-btn" id="copyCmdBtn" type="button">Copy Full Cmd</button>
+              </div>
+              <pre class="code-box" id="reproCmd"></pre>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- BRING YOUR OWN SIGNATURE -->
+    <section class="section section-alt" id="byos">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">Interactive Sandbox</div>
+            <h2>Bring Your Own Post-Quantum Signature</h2>
+          </div>
+          <div class="mode-tabs" role="tablist">
+            <button class="mode-tab active" data-byos="generate" type="button">Generate &amp; Sign In-Browser</button>
+            <button class="mode-tab" data-byos="paste" type="button">Paste Custom Hex</button>
+          </div>
+        </div>
+
+        <div class="panel byos-panel">
+          <div class="byos-grid">
+            <div class="byos-left">
+              <div class="field-row">
+                <label class="field">
+                  <span>Precompile Algorithm</span>
+                  <select id="byosAlg">
+                    <option value="mldsa65">0x71 · ML-DSA-65 (FIPS 204 · 5,293 B · fast in browser)</option>
+                    <option value="slhdsa">0x72 · SLH-DSA-SHA2-128s (FIPS 205 · 7,920 B · ~3s sign)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div id="byosGenMode">
+                <label class="field">
+                  <span>Message (hashed with SHA-256 into BEP-736's 32-byte digest)</span>
+                  <input id="byosMsgText" type="text" value="Hello BNB Smart Chain Hooke post-quantum precompile!" />
+                </label>
+
+                <div class="byos-primary-row">
+                  <button class="btn btn-primary" id="byosGenBtn" type="button">Generate Keypair &amp; Sign</button>
+                  <button class="btn btn-gold" id="byosVerifyBtn" type="button" disabled>Verify Live on Chapel Testnet</button>
+                </div>
+
+                <div class="tamper-bar" aria-label="Tamper controls">
+                  <span class="tamper-label">Tamper Lab:</span>
+                  <button class="btn-tiny" id="byosFlipPkBtn" type="button" disabled>Flip PK Bit</button>
+                  <button class="btn-tiny" id="byosFlipMsgBtn" type="button" disabled>Flip Msg Bit</button>
+                  <button class="btn-tiny" id="byosFlipSigBtn" type="button" disabled>Flip Sig Bit</button>
+                  <button class="btn-tiny" id="byosAppendBtn" type="button" disabled>+1 Byte</button>
+                  <button class="btn-tiny" id="byosTruncBtn" type="button" disabled>-1 Byte</button>
+                  <button class="btn-tiny" id="byosResetBtn" type="button" disabled>Restore Valid</button>
+                </div>
+
+                <p class="hint-text" id="byosStatus">
+                  Uses <code>@noble/post-quantum</code> locally in your browser (ephemeral test-only keys, never stored).
+                </p>
+              </div>
+
+              <div id="byosPasteMode" hidden>
+                <div class="paste-toolbar">
+                  <span class="mono-dim" id="pasteLenSummary">PK 0/1,952 B · Msg 0/32 B · Sig 0/3,309 B</span>
+                  <button class="btn-tiny" id="loadSamplePasteBtn" type="button">Load Valid Sample Vector</button>
+                </div>
+                <label class="field">
+                  <span>Public Key Hex (<span id="pastePkExpect">1,952</span> bytes)</span>
+                  <textarea id="pastePk" rows="2" placeholder="hex without 0x..."></textarea>
+                </label>
+                <label class="field">
+                  <span>Message Hex (32 bytes)</span>
+                  <input id="pasteMsg" type="text" placeholder="64 hex chars (32 bytes)" />
+                </label>
+                <label class="field">
+                  <span>Signature Hex (<span id="pasteSigExpect">3,309</span> bytes)</span>
+                  <textarea id="pasteSig" rows="3" placeholder="hex without 0x..."></textarea>
+                </label>
+                <div class="byos-primary-row">
+                  <button class="btn btn-gold" id="byosPasteVerifyBtn" type="button">Verify Custom Hex on Chapel</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="byos-right">
+              <div class="byos-result-card" id="byosResultCard">
+                <div class="card-head">
+                  <span class="card-kicker">LIVE PRECOMPILE VERDICT</span>
+                  <span class="mono-dim" id="byosLatency">—</span>
+                </div>
+                <div class="byos-verdict" id="byosVerdict">Generate or paste a signature to verify.</div>
+                <div class="byos-checks">
+                  <div class="check-row">
+                    <span>Chapel RPC (<code>eth_call</code>)</span>
+                    <strong id="byosRpcVal">—</strong>
+                  </div>
+                  <div class="check-row">
+                    <span>Local <code>@noble/post-quantum</code></span>
+                    <strong id="byosLocalVal">—</strong>
+                  </div>
+                  <div class="check-row">
+                    <span>Payload State</span>
+                    <strong id="byosPayloadMeta">No payload ready</strong>
+                  </div>
+                  <div class="check-row">
+                    <span>32-Byte Digest</span>
+                    <code class="trunc-hex" id="byosDigestVal">—</code>
+                  </div>
+                  <div class="check-row">
+                    <span>Public Key Preview</span>
+                    <code class="trunc-hex" id="byosPkVal">—</code>
+                  </div>
+                  <div class="check-row">
+                    <span>Calldata Length</span>
+                    <strong id="byosLenVal">—</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- GAS ECONOMICS, SPEC & HONEST LIMITS -->
+    <section class="section" id="spec">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">Measured On-Chain Economics</div>
+            <h2>BEP-736 Specification &amp; Real Chapel Gas Breakdown</h2>
+          </div>
+        </div>
+
+        <div class="spec-grid">
+          <div class="panel">
+            <h3>Measured <code>eth_estimateGas</code> on Chapel</h3>
+            <p class="panel-sub">
+              BEP-736 fixes precompile execution at <strong>9,000 gas</strong> (<code>0x71</code>) and <strong>30,000 gas</strong> (<code>0x72</code>).
+              On direct transactions with 5–8 KB calldata, EIP-7623's calldata floor (<code>21,000 + 10 × (zero + 4×nonZero)</code>) dominates total tx gas—while inside a smart contract <code>STATICCALL</code>, only the fixed precompile gas applies.
+            </p>
+            <div class="table-wrap">
+              <table class="data-table" id="gasTable">
+                <thead>
+                  <tr>
+                    <th>Vector</th>
+                    <th>Input</th>
+                    <th>Spec Gas</th>
+                    <th>EIP-7623 Floor</th>
+                    <th>eth_estimateGas</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>Exact Input Layout &amp; Solidity Usage</h3>
+            <p class="panel-sub">
+              Strict byte concatenation with no selector, offset, or padding: <code>publicKey || message || signature</code>.
+              Invalid length, encoding, or signature returns 32-byte <code>0</code> without reverting.
+            </p>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Precompile</th>
+                    <th>Addr</th>
+                    <th>PK</th>
+                    <th>Msg</th>
+                    <th>Sig</th>
+                    <th>Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>MLDSA65VERIFY</code></td>
+                    <td><code>0x71</code></td>
+                    <td>1,952 B</td>
+                    <td>32 B</td>
+                    <td>3,309 B</td>
+                    <td><strong>5,293 B</strong></td>
+                  </tr>
+                  <tr>
+                    <td><code>SLHDSASHA2128SVERIFY</code></td>
+                    <td><code>0x72</code></td>
+                    <td>32 B</td>
+                    <td>32 B</td>
+                    <td>7,856 B</td>
+                    <td><strong>7,920 B</strong></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <pre class="code-box solidity-box">function verifyPQ(address verifier, bytes memory input)
+    internal view returns (bool)
+{
+    (bool ok, bytes memory result) = verifier.staticcall(input);
+    return ok &amp;&amp; result.length == 32 &amp;&amp; abi.decode(result, (uint256)) == 1;
+}</pre>
+          </div>
+        </div>
+
+        <div class="panel limits-panel">
+          <div class="limits-grid">
+            <div>
+              <h3>Honest Scope &amp; Limitations</h3>
+              <ul class="plain-list">
+                <li><strong>Public RPC vs. per-client isolation:</strong> Running against a public Chapel RPC verifies whichever client backs that endpoint; use the <em>Differential Compare</em> selector with two local endpoints to compare <code>bsc</code> (geth) vs. <code>reth-bsc</code> directly.</li>
+                <li><strong>Reference client check:</strong> All 126 vectors were also verified locally against <code>bnb-chain/bsc</code> (<code>core/vm</code>, commit <code>51bc0a1</code>, Cloudflare CIRCL <code>v1.6.5</code>) with 126/126 passing.</li>
+                <li><strong>Experimental &amp; independent:</strong> Built as an open-source public conformance tool. Not audited and not affiliated with BNB Chain.</li>
+              </ul>
+            </div>
+            <div>
+              <h3>Credits &amp; References</h3>
+              <ul class="plain-list">
+                <li><strong>BEP-736:</strong> BNB Chain Post-Quantum Signature Verification Precompiles specification &amp; Hooke tracker.</li>
+                <li><strong>C2SP Wycheproof:</strong> Official <code>mldsa_65_verify_test.json</code> corpus (all 53 exact-fit BEP-736 vectors included).</li>
+                <li><strong>Independent Verifiers:</strong> Node.js 24 <code>node:crypto</code> (OpenSSL FIPS 204/205), <code>@noble/post-quantum</code>, and Cloudflare CIRCL in <code>bnb-chain/bsc</code>.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>BSC Post-Quantum Conformance Lab · MIT License</span>
+      <span>BEP-736 · <code>0x71</code> ML-DSA-65 · <code>0x72</code> SLH-DSA-SHA2-128s</span>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
